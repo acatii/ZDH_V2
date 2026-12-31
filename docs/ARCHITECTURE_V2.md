@@ -100,7 +100,7 @@ StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConf
 | 契约 | 归属层 | 说明 |
 |------|--------|------|
 | `FramePacket` | capture | 单帧采集结果（序号/时间/尺寸/黑屏/焦点/来源） |
-| `MobEntity` | perception | 单只怪物（含 `conf` 与 `detected_at` 新鲜度） |
+| `MobEntity` | perception | 单只怪物（含 `conf` 与 `detected_at` 新鲜度）；`x`/`y` 可为 `None`＝该维度不可信，下游忘判空会直接 `TypeError` |
 | `WorldState` | world_model | 当前位姿与定位质量（`loc_source` / `vr_clamped_*` / `probe_y_disagreement` / `teleport_expected`） |
 | `MotionPrediction` | world_model | 决策前预测，决策层禁止自行外推 |
 | `WorldSnapshot` | world_model | 唯一只读黑板（含 `energy` / `rest_state` / `physics_signature` / `platform_mob_density` / `prediction`） |
@@ -112,11 +112,22 @@ StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConf
 | `SkillKeySpec` | skills | 技能按键/节流参数（`hold_mode` 三语义、`direction`、`range_min_max`、`cd_ms`） |
 | `SkillParamLedger` | skills | 参数账单，`format_one_line()` 输出固定一行 |
 | `SkillRequest` / `SkillOutcome` | decision ↔ skills | 请求/回报（含退出原因码、超时、外部打断、`resume_hint`） |
-| `KeyPulse` / `ShellCommand` / `ShellFeedback` | hardware_shell | 幂等 `cmd_id`、优先级、`trigger_source`、`raw_pin_level`；`hold_exempt_keys ⊆ charge_keys ⊆ desired_holds` 构造期强校验 |
+| `KeyPulse` / `ShellCommand` / `ShellFeedback` | hardware_shell | 幂等 `cmd_id`、优先级、`trigger_source`、`raw_pin_level`；`hold_exempt_keys ⊆ charge_keys ⊆ desired_holds` 且 `pulses` 与 `desired_holds` 不相交，均在构造期强校验 |
 | `ReplayRecord` | memory | 带 `dirty`/`physics_signature`/`geom_key`/`energy`/`rest_state`/`external_interference`/`rng_seed` |
 | `StepOutput` | core | `ideal_cmd` + `ledger` + `active_edge_id` + `state_tag` |
 
-> 变更规则：字段增删 ⇒ `SCHEMA_VERSION + 1` ⇒ 同步本表 ⇒ 通知视觉/硬件/UI 三位同事。
+### 4.1 `SCHEMA_VERSION` 判据
+
+当前 `SCHEMA_VERSION = 1`，其性质是**未落盘基线**：
+
+| 情形 | 是否升版 | 说明 |
+|------|----------|------|
+| 首次落盘前就地修订字段（增加/删除/改类型/改默认值） | **不升版** | 尚无任何 `replay_v2` 文件依赖旧结构，升版号只会制造“假兼容” |
+| 首次产生 `replay_v2` 落盘之后，任何字段增删或语义变更 | **必须升版** | 旧回放文件从此存在，版本号是唯一的兼容判据 |
+| `ReplayRecord` 自身字段变更 | **必须升版**（无论是否已落盘） | 它是记忆/巩固的落地格式，改动即破坏离线汇总链路 |
+| 仅新增 `__post_init__` 校验、不改字段 | 不升版 | 契约形状未变，属于收紧不变量；但若收紧会让历史数据非法，则等同字段变更，必须升版 |
+
+升版同时必须：同步本表 → 更新 `tests/test_m0_smoke.py` 字段快照 → 通知视觉/硬件/UI 三位同事 → 在 `MIGRATION_PLAN.md` 记录旧版本的处置方式。
 
 ## 5. 三按键语义（tap / hold / charge）
 
@@ -133,6 +144,8 @@ StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConf
 - **豁免必须与蓄力绑定（构造期强制）**：`ShellCommand` 要求 `hold_exempt_keys ⊆ charge_keys ⊆ desired_holds`；
   未声明 charge 就豁免、charge 键没被按住、豁免键不在 charge 集合内，三种越权组合一律 `ValueError` 拒绝构造。
   这是防止上层把任意键标成“豁免”从而绕过 400ms 看门狗的硬闸，靠评审骂人是不够的；
+- **`pulses` 与 `desired_holds` 必须不相交（构造期强制）**：同一个键“既持续按住又定时脉冲”没有可判定语义，
+  安全壳无法解释这一帧到底该按住还是该抬，因此构造即 `ValueError`；同一键的重复脉冲仍合法（连击）；
 - `priority` 由 decision 给出，安全壳只认数值，不认来源（`trigger_source` 仅用于日志与回填）。
 
 ## 6. `drop_down` 三段下跳时序
@@ -239,3 +252,4 @@ jump_across  →  jump_across|gap=<16px 桶>|dy=<64px 桶>
 | `FramePacket` 富字段（撕裂检测/像素格式/ROI） | **暂不并入 schema 1**，M1 定稿后再升 `SCHEMA_VERSION = 2` | 采集侧尚未实现，先冻结最小契约，避免空字段成为事实负担 |
 | 空集与未知的区分（`mobs=()` vs 未知） | **M1 前裁定**，倾向 schema 2 增加显式“未知”表达 | 决策层会据此误判“清图完成”，属语义缺陷而非字段缺失 |
 | `MobEntity` 的 `world_x/world_y` | **不进 schema 1** | 世界坐标只能由 `world_model` 唯一写入，感知层填坐标会破坏铁律三 |
+| `MobEntity.x/y` 可空（T5 拍板） | **已采纳**：改为 `float \| None`，`None`＝该维度不可信 | 半个坐标算出的落点比“没有坐标”更危险；下游忘判空会在算术处立刻 `TypeError`，不允许静默降级 |

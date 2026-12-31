@@ -310,7 +310,7 @@ LatestSlot[MobView]
 
 **输出**
 
-- `MobEntity` 列表（见 §8.2），带 `source_seq`、`source_captured_at`、`conf`、`cls`。注意：现有 `MobEntity.x/y` 是世界坐标且**非 Optional**，当 `cam` 不可信时 perception 无法在不猜值的前提下填充——这是 §8.2 的核心争议点，需 core 裁定。
+- `MobEntity` 列表（见 §8.2），带 `source_seq`、`source_captured_at`、`conf`、`cls`。已拍板（T5）：`x/y` 改为 `float | None`，`None` = 该维度不可信；因此 `cam` 不可信时 perception 直接留 `None`，无需也不允许填 `0.0`。
 - 可选：轻量跟踪（IoU 匹配 + 匈牙利/贪心，仅用于稳定 `track_id`，**不做速度外推**）。跟踪在慢线内完成，跨帧状态仅含 `track_id → last_bbox, last_seen_seq`，容量上限 64。
 
 **与小地图的交叉校验（可选，M3）**
@@ -693,8 +693,8 @@ models/mob_yolo11n_int8.onnx
 
 | 对象 | 现有字段（v1） | 感知侧缺失 / 冲突 | 后果 |
 | --- | --- | --- | --- |
-| `FramePacket` | `frame_seq, captured_at(float), width, height, is_black, window_focused, source_name` | 像素访问通道（`buf`）、`stride`/`fmt`、`client_rect`、`dpi_scale`、`generation`、`content_seq`、`stale` | 无 `buf` 无法零拷贝取 ROI；无 `client_rect`/`dpi_scale` 标定必然错位；无 `generation` 无法在重建后作废缓存 |
-| `MobEntity` | `mob_id, x, y, platform_id, cls, conf, detected_at` | 屏幕 `bbox`/`anchor`、`source_frame_seq`、`track_id`、`world_ok`、`is_boss`；`x/y` 非 Optional | `cam` 不可信时无法合规填 `x/y`（会违反"不猜值"）；无 `bbox` 则 UI 无法画框、decision 无法判"贴脸/远端" |
+| `FramePacket` | `frame_seq, captured_at(float), width, height, is_black, window_focused, source_name` | 元信息：`content_seq`、`generation`、`client_rect`、`dpi_scale`、`stale`；像素通道**不进 contracts**（T2 已拍板，由 `capture.Frame` 提供） | 缺 `client_rect`/`dpi_scale` 标定必然错位；缺 `generation`/`content_seq` 无法区分"复用帧"与"后端重建" |
+| `MobEntity` | `mob_id, x, y, platform_id, cls, conf, detected_at`（`x/y` 已改 `float \| None`，T5 已采纳） | 屏幕 `bbox`/`anchor`、`source_frame_seq`、`track_id`、`is_boss`（`world_ok` 已不需要） | 无 `bbox` 则 UI 无法画框、decision 无法判"贴脸/远端"；`x/y=None` 需消费方显式处理 |
 | `WorldSnapshot` | `mobs: tuple = ()`、`mobs_age_ms: float \| None = None`（已采纳）、`hp_ratio/mp_ratio: float \| None`、`world: WorldState` | `mobs` 的"空 vs 未知"标志、`buffs`、异常位图、感知健康度 | `mobs` 默认 `()` 仍会静默撒谎（从未检测时也像"刚看过、没有怪"）；`mobs_age_ms` 的 `None` 语义已修正 |
 | `WorldState` | `cam_x, cam_y, loc_source, confidence, ...` | 基本够用 | perception 只提供 cam 候选与 `source`，最终由 world_model 填 `WorldState` |
 
@@ -703,10 +703,10 @@ models/mob_yolo11n_int8.onnx
 | 编号 | 议题 | 我方建议 |
 | --- | --- | --- |
 | T1 | 时钟不统一：contracts 用 float 秒、`capture.Frame` 用 `ts_qpc`、UI `Notice` 用 `ts_mono_ns` | 以 QPC 为唯一源；contracts 提供 `qpc_to_sec()` 换算函数，感知快照边界统一为 float 秒 |
-| T2 | `FramePacket` 是否需要像素通道 | **像素本体不进 contracts**（contracts 只 import 标准库、不引 numpy）。感知消费 `capture.Frame`（带 `buf: memoryview`）做像素运算，`FramePacket` 只做元数据/日志/回放索引；若裁定由 `FramePacket` 承担，则只允许 `memoryview` 类型 |
+| T2 | `FramePacket` 是否需要像素通道 | **已拍板**：不携带 `memoryview`，保持纯元信息；perception 直接消费 `capture.Frame`（`buf`/`stride`/`generation` 都在 `Frame` 上） |
 | T3 | `mobs_age_ms` 默认值 | **已采纳**（`ARCHITECTURE_V2.md` §14）：`float \| None = None`，`None` = 从未产出 |
 | T4 | `mobs` 空集与未知 | 新增 `mobs_valid: bool = False`（`False` 时 core 不得据此判断"清图完成"） |
-| T5 | `MobEntity.x/y` 可空性 | 优先 `x/y: float \| None`；若不愿改类型，则新增 `world_ok: bool`，且 `world_ok=False` 时 `core` **禁止读取** `x/y` |
+| T5 | `MobEntity.x/y` 可空性 | **已拍板**：`x/y: float \| None`（`None` = 该维度不可信），核心架构同步契约中；不再引入 `world_ok` |
 | T6 | 反向反馈通道 | 新增 `PerceptionHints{moving_command: bool, last_move_at: float, expected_map_id: str \| None}`（core → perception，只读），用于 §3.6 卡地形判定；不复用 `WorldSnapshot` 反读（会造成循环依赖） |
 | T7 | 平台归属分工 | `MobEntity.platform_id` 由 **world_model** 填（perception 不猜平台，默认 `-1` 表示未定） |
 | T8 | 接口形态 | **拉**：`perception.tick(now: float) -> PerceptionSnapshot`；不使用回调推送（避免重入、便于回放） |
@@ -716,7 +716,8 @@ models/mob_yolo11n_int8.onnx
 ```python
 @dataclass(frozen=True, slots=True)
 class FramePacket:
-    # ---- 现有（保持不变） ----
+    # 定位（T2 已拍板）：FramePacket 只承载纯元信息，不含任何像素通道；
+    # 像素由 capture.Frame 直接交给 perception，contracts 不引 numpy/memoryview 语义。
     frame_seq: int
     captured_at: float            # 单调秒；必须与 capture.Frame.ts_qpc 同源
     width: int
@@ -724,13 +725,13 @@ class FramePacket:
     is_black: bool
     window_focused: bool
     source_name: str
-    # ---- 建议新增（均有默认值，不破坏既有构造点） ----
+    # ---- 建议新增（均为元信息，仍有默认值，不破坏既有构造点） ----
     content_seq: int = 0          # 仅"确有新画面"时递增；区分复用帧
     generation: int = 0           # 后端重建代数；变化即坐标/缓存失效
     client_rect: tuple[int, int, int, int] = (0, 0, 0, 0)  # 客户区物理像素矩形
     dpi_scale: float = 1.0
     fmt: str = "BGRA8"
-    stride: int = 0               # 0 表示紧致打包
+    stride: int = 0               # 0 表示紧致打包；仅作诊断，像素由 Frame 提供
     stale: bool = False
     timestamp_quality: str = "exact"   # "exact" | "coarse"
     capture_ms: float = 0.0       # 采集耗时，用于区分"采集慢/推理慢"
@@ -742,7 +743,7 @@ class FramePacket:
 2. `content_seq` + `stale` 让"相机静止导致的复用帧"与"链路卡死"可区分（CAPTURE §1.6 已定义，contracts 未承接）。
 3. `client_rect` + `dpi_scale` 是 ROI 坐标系的唯一来源，缺任一项标定必然错位（CAPTURE §2.5 已强调 DPI 感知）。
 4. `generation` 是缓存失效的触发器：必须能在快照里看到，否则 perception 只能靠"猜它变了"。
-5. `stride` 仅作诊断；感知侧若直接消费 `Frame.buf` 则由 `Frame` 提供。
+5. `fmt` / `stride` 仅作诊断与日志；**像素本体不从 `FramePacket` 取**（T2 已拍板），感知直接消费 `capture.Frame.buf` 并按 `Frame.stride` 构造视图。
 
 ### 8.2 `MobEntity`（差异 + 建议）
 
@@ -751,8 +752,8 @@ class FramePacket:
 class MobEntity:
     # ---- 现有 ----
     mob_id: int
-    x: float | None               # 【建议改可空】cam 不可信时必须为 None
-    y: float | None
+    x: float | None               # 【已采纳 T5】None = 该维度不可信
+    y: float | None               # 【已采纳 T5】None = 该维度不可信
     platform_id: int              # 【分工】world_model 填；perception 留 -1
     cls: str
     conf: float
@@ -770,7 +771,7 @@ class MobEntity:
 
 1. `detected_at` 必须是**源帧采集时刻**而不是"我算完的时刻"，否则 `mobs_age_ms` 会把推理耗时算进新鲜度，导致决策层误判"怪很旧"。
 2. `bbox`/`anchor` 是 `decision` 与 UI 叠加层（UI_SPEC §Overlay 平台/目标框）都需要的，且必须由 perception 提供——**不能让 UI 或 decision 自己从世界坐标反推屏幕坐标**（那等于复制一套相机模型）。
-3. `world_ok` 与 `x/y` 可空二者取其一（T5），务必在 M1 前定；本模块两种方案都能实现，但**不接受**"cam 不可信时填 0.0 当没事"。
+3. `x/y` 可空已拍板（T5），因此不再需要 `world_ok` 标志：`cam` 不可信时直接留 `None`，消费方（world_model/core）见到 `None` 即视为该维度未知。**红线不变**：绝不接受"cam 不可信时填 `0.0` 当没事"。
 
 ### 8.3 `WorldSnapshot`（差异 + 建议）
 
@@ -931,7 +932,7 @@ class PerceptionSnapshot:       # perception 唯一交付物（world_model 消�
 | 2 | `None` 的载体 | `Optional` + `reasons` 映射（MVP 简单） vs `Valid[T]{value, reason}`（更严谨） | 建议 MVP 用前者，M3 若字段膨胀再升级 |
 | 3 | 推 vs 拉 | **拉**：`core.step()` 调 `perception.tick(now)` | 纯函数、可复现、避免回调重入 |
 | 4 | `mobs_age_ms` 归属 | 快照给 `mobs.source_captured_at` + 辅助方法，**消费者算** | 快照生成后年龄持续增长，固化会失真 |
-| 5 | `MobEntity.x/y` 是否可空 | 可空，或加 `world_ok` 标志（T5） | 避免"用旧相机算新坐标"的静默错误 |
+| 5 | `MobEntity.x/y` 是否可空 | **已拍板**：可空（T5），不再加 `world_ok` | 避免"用旧相机算新坐标"的静默错误 |
 | 6 | 空集与未知的区分 | **必须区分** `()` 与 `None`（T4） | 否则"清图完成"会被误判 |
 | 7 | 时间单位 | 时间戳 float 秒（QPC 同源）、时长 float ms（T1） | 与现有 contracts 字段对齐，避免全局改造 |
 | 8 | 快照能否跨 tick 持有 | 允许（frozen），但 `age` 必须由调用方传入 `now` 重算 | 便于 core 做缓存判断 |
@@ -943,7 +944,7 @@ class PerceptionSnapshot:       # perception 唯一交付物（world_model 消�
 ### 8.7 待核心确认的风险项
 
 - 若 `FramePacket` 的 `captured_at` 实际是墙上时钟（而非 QPC 单调源），`age` 体系必须整体改为"逻辑帧号 + 已知映射"，请在 M1 骨架冻结前定稿（T1）。
-- 若 capture 不提供 `content_seq` / `generation` / `stale`，感知无法区分"画面静止复用帧"与"链路卡死"，会把正常站立误判为卡屏——这是最可能引发误报警的一条（T2）。
+- 若 `capture.Frame` 未实际提供 `content_seq` / `generation` / `stale`（CAPTURE §1.2 已设计提供，需 M1 落地核对），感知将无法区分"画面静止复用帧"与"链路卡死"，会把正常站立误判为卡屏——这是最可能引发误报警的一条（T2）。
 - 若 core 拒绝 T6 反向反馈，则"卡地形"判定降级为"只报 cam 长时间不变"，由 core 结合自身指令判断，可接受但会多一次耦合。
 - `SCHEMA_VERSION` 从 1 → 2 的变更建议**一次性合并**（T1/T3/T4/T5 一起），避免 `replay_v2` 多次迁移；变更后必须同步 `docs/ARCHITECTURE_V2.md` 契约表。
 

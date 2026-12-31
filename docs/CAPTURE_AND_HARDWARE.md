@@ -139,7 +139,13 @@ class FrameSource(Protocol):
 关键判断：
 
 - **首选 DXGI 的真正理由不是速度，而是"窗口可见性无关"**：复制的是显示器内容，玩家把游戏窗口失焦或部分遮挡时仍可采集。这是"输入让权"策略能成立的前提。
-- `bitblt` / `printwindow` / `mss` 三者都属于"依赖窗口可见"的兜底路径，一旦降级到它们，必须**同时把安全等级降到 `L1`（软暂停、只观察不动作）**，因为此时采集的可靠性已不足以支撑自动操作。此约束需写入 §2.2 的降级矩阵。
+- `bitblt` / `printwindow` / `mss` 三者属于"依赖窗口可见"的兜底路径，**但降级到它们本身不改变安全等级**（M0 拍板，原"强制锁 `L1`"的建议作废）。进入兜底后端时只做三件事，全部属"降级运行"而非"暂停"：
+  1. **告警**：`SourceHealth.state=degraded`，UI 常驻显示当前后端名与原因，日志留痕；
+  2. **降频**：采集节流到 `degraded_fps`（默认 30fps），把 CPU 预算留给 `perception`；
+  3. **放宽新鲜度**：暂停判定用 `pause_frame_age_ms` 由 200ms 放宽到 400ms（仅放宽"是否暂停"，不放宽"精确动作门限" `max_frame_age_ms=200ms`，见 §1.1）。
+- 只有在**可观测指标真的不合格**时才升级处置（判据可测，不做主观推断）：
+  - 滑动窗口 `fps_window_s`（默认 2s）实测 fps < `min_fps`（默认 15）→ 继续降级到下一后端；全链皆低 → `L1`；
+  - 连续黑屏 / 目标窗口失焦 / 最小化 → 本就是 §2.2 的独立触发器，按 §2.2 落级，与"当前用的是哪个后端"无关。
 - `printwindow` 必须跑在带超时的独立调用里（必要时用一次性线程 + `abandon` 语义），绝不允许卡住采集线程。
 - 统一输出 BGRA8；遇到 10bit/HDR、`DXGI_FORMAT_R10G10B10A2`、`B8G8R8A8_SRGB` 一律在 source 内部转换，不把格式差异泄漏给 `perception`。
 
@@ -181,12 +187,12 @@ class FrameSource(Protocol):
 ```
 close() → 等待 0/50/150/400ms 退避 → 尝试 probe+open 同一后端（最多 3 次）
   └─ 成功：generation += 1，清空单槽旧帧，health.state=ok
-  └─ 全败：写入 L1 软暂停 → 降级到下一后端 → 若全链失败 → L2 硬暂停 + 报警
+  └─ 全败：降级到下一后端（仅告警 + 降频，不落 `L1`）→ 若全链失败 → `L2` 硬暂停 + 报警
 ```
 
 **回切（升级）策略**：每 `upgrade_probe_interval_s`（默认 10s）探测一次更高优先级后端；**连续 3 次探测成功且当前后端已稳定运行 ≥ 10s** 才回切，防止"频繁抖动式来回切"。回切时 `generation += 1`，并强制丢弃上一帧（避免新旧坐标混用）。
 
-**抖动抑制参数**：
+**抖动抑制与降级运行参数**：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -195,6 +201,10 @@ close() → 等待 0/50/150/400ms 退避 → 尝试 probe+open 同一后端（�
 | `upgrade_probe_interval_s` | 10 | 回切探测周期 |
 | `upgrade_confirm_count` | 3 | 连续成功次数门槛 |
 | `min_dwell_s` | 10 | 最短停留时间 |
+| `degraded_fps` | 30 | 兜底后端的采集节流上限 |
+| `pause_frame_age_ms` | 200（兜底后端 400） | 触发 `L1` 的帧年龄阈值；与精确动作门限 `max_frame_age_ms` 分开 |
+| `min_fps` | 15 | 低于此值继续降级；全链皆低才 `L1` |
+| `fps_window_s` | 2 | 帧率滑动窗口 |
 
 ### 1.8 为双机采集卡 / 共享内存预留的扩展口
 
@@ -235,10 +245,11 @@ magic(4) | version(2) | width(2) | height(2) | stride(2) | fmt(2)
 | 窗口最小化 | `IsIconic(target_hwnd)` | 100ms | `L1` | 最小化时 DXGI 裁剪区会变成桌面其它内容，禁止采信 |
 | 黑屏/冻结 | §1.6 规则 | 每帧 | `L1` → 持续则 `L2` | 连续 3s 仍黑屏升 `L2` |
 | 分辨率/DPI 突变 | `WM_DISPLAYCHANGE` + `GetDpiForWindow` + `client_rect` 比对 | 事件 + 100ms 兜底轮询 | `L1` | 需等画面连续 K=3 帧尺寸一致后才允许恢复 |
-| 采集降级到"可见性依赖"后端 | `supervisor` 通知 | 事件 | `L1` | 见 §1.4 |
+| 采集降级到"可见性依赖"后端 | `supervisor` 通知 | 事件 | **不落级**（仅告警 + 降频至 `degraded_fps` + `pause_frame_age_ms` 放宽到 400ms） | M0 拍板：降级本身不暂停；见 §1.4 |
+| 采集帧率跌破阈值 | 滑动窗口 `fps_window_s` 实测 fps < `min_fps` | 1s | 继续降级；全链皆低 → `L1` | 兜底后端"跑得慢"才是暂停理由，而非"用了兜底后端" |
 | 串口写失败/断连 | `hardware_shell` 上报 | 事件 | `L1` → 2 次内不解则 `L2` | 硬件心跳超 400ms 视为已自动松键 |
 | 外部测谎源断连/超时 | §4.4 | 事件 / 1500ms | 依赖程度决定 `L1`/`L2` | 见 §4.4 矩阵 |
-| 帧年龄超限 | `frame_age_ms > max_frame_age_ms` | 每轮 `step()` | `L1` | 不给旧帧做决策 |
+| 帧年龄超限 | `frame_age_ms > pause_frame_age_ms` | 每轮 `step()` | `L1` | 不给旧帧做决策 |
 
 ### 2.3 真人输入与"自注入"的区分
 
@@ -340,23 +351,57 @@ magic(4) | version(2) | width(2) | height(2) | stride(2) | fmt(2)
 | --- | --- | --- |
 | `min_cmd_gap_ms` | 15 | 任意两条下行指令最小间隔 |
 | `key_hold_min_ms` | 35 | 短于此的按下可能被游戏轮询漏掉 |
-| `key_hold_max_ms` | 1200 | 超过即触发强制释放 |
+| `key_hold_max_ms` | 1200 | 仅约束**普通键**；可续租键（移动/蓄力）走 `renew_gap_ms` |
+| `renew_gap_ms` | 500 | `renew_hold` 续租周期（= 固件 3000ms 窗口 / 6） |
+| `charge_grace_ms` | 800 | 蓄力声明时长之外的宽限，计入固件 `hold_deadline` |
 | `cmd_rate_limit` | 20 次/s，滑动窗口 1s | 超限告警 + `L1` |
 | `action_rate_limit` | 6 次/s（技能类） | 防止 FSM 抖动刷技能 |
 | `queue_capacity` | 32 | 满则丢最旧（`release_all` 例外） |
 
-**Longest-Hold 保护规则**：
+**Longest-Hold 保护（M0 拍板：三层计时 + 续租续命）**
 
-- host 维护 `held: dict[key, press_ts]`（影子状态），每 50ms 巡检一次：`now - press_ts > hold_max` 且**未命中豁免** → 立即对该键发 `key_up`，并记 `longest_hold_trip`。
-- 固件侧保留**独立硬上限**（建议 `FW_KEY_HARD_MAX_MS = 3000`）：超过即强制释放该键并上报 `watchdog_reason=hard_max`。这是防 host 假死/串口半双工卡住的最后防线，**不能由 host 配置关闭**。
+三层计时互相独立，谁先到期谁生效，**不合并、不互相信任**：
 
-**豁免规则**：
+| 层 | 位置 | 计时对象 | 超时行为 | 是否可配 |
+| --- | --- | --- | --- | --- |
+| 链路级 | 固件 | 400ms 内无任何合法帧 | 全键强松 + 进 safe 态，`watchdog_trips += 1` | **不可放宽**（§3.6） |
+| 单键级 | 固件 | 每个已按下键的 `hold_deadline` | 只松该键，上报 `watchdog_reason=hard_max` | **不可下调、不可关闭**（`FW_KEY_HARD_MAX_MS = 3000`） |
+| 业务级 | host | 影子态 `held[key]` | 普通键超 `key_hold_max_ms`（1200ms）→ `key_up` | 可配 |
 
-| 类别 | 豁免方式 | 上限 |
-| --- | --- | --- |
-| 合法移动键（方向键、跳跃/上跳组合中的持续移动键，由 `core/contracts` 键位表标注 `movement=True`） | 在"移动任务"有效期内允许长按；每 500ms 由 FSM 显式续期（renew），未续期即按 `hold_max` 处理 | 单次移动任务累计 ≤ 30s，超时 `L1` |
-| `charge` 蓄力类技能 | 指令携带 `expect_hold_ms`（FSM 声明蓄力时长），安全壳按 `expect_hold_ms + charge_grace_ms`（默认宽限 800ms）放行 | 期望时长上限 5000ms；超出声明一律按 `hold_max` |
-| 其他（普攻、技能、交互键） | 不豁免 | `hold_max` |
+具体规则：
+
+- **普通键**：host 维护 `held: dict[key, HoldState]`，每 50ms 巡检，`now - press_ts > key_hold_max_ms` 且未登记为可续租 → 立即 `key_up`，记 `longest_hold_trip`。
+- **可续租键**（移动键、蓄力键）：host 不用固定时长判死，改为检查"最近一次续租时刻"：`now - last_renew_ts > renew_gap_ms * 2`（默认 1000ms）→ 立即 `key_up`。即 host 自己先认输，**不把兜底责任推给固件的 3000ms**。
+- **固件单键 `hold_deadline` 的赋值**：按下时置 `now + min(expect_hold_ms + charge_grace_ms, FW_KEY_HARD_MAX_MS)`；此后每收到一次该键的 `renew_hold`，重置为 `now + FW_KEY_HARD_MAX_MS`。这样**超过 3s 的蓄力不需要放宽固件硬上限**，而是靠续租把窗口一段段推到未来。
+- 两条释放路径必须可从日志区分：`reason=host_expire`（host 主动到期）与 `reason=hard_max`（固件兜底触发）——后者出现即代表 host 续租链断了，属需要复盘的安全事件。
+
+### 3.5.1 续租（`renew_hold`）机制
+
+- **语义**：仅延长"已按下键"的合法按住窗口，**不产生新的按下动作**，因此天然幂等（同 `cmd_id` 重发安全）。
+- **驱动者**：`hardware_shell` 内部的独立 tick（默认 **500ms**），扫描 `renewable` 集合（由 `movement=True` 或 `expect_hold_ms > 0` 登记时加入），逐个发 `renew_hold`。**不依赖 FSM 心跳**：FSM 只声明"要按多久"，续命由 `hardware_shell` 负责——这样 FSM 卡顿不会导致蓄力中断，也避免 FSM 高频写串口。
+- **预算**：500ms 周期 / 3000ms 窗口 = 6 次机会，连续丢 2 次仍不触发强松；与 400ms 链路看门狗不冲突——100ms `ping` 保链路存活，500ms `renew_hold` 保单键窗口。
+- **正常收口**：`expect_hold_ms`（或移动意图）用尽后由 `hardware_shell` 主动 `key_up`；固件 3000ms 只作兜底。
+- **容错**：对未按下或已松开的键收到 `renew_hold` → `rejected_stale`，不报错、不重试、不重复续租。
+- **与节流的关系**：续租走同一写队列，但优先级低于 `release_all`、高于普通动作；队列满时**先丢普通动作、保续租**（丢续租会直接把键送进 `hard_max`）。
+
+### 3.5.2 N3：`charge_keys` ↔ `movement` / `expect_hold_ms` 的协议映射
+
+配置侧（`config`：`keymap.movement_keys`、`skills[].charge_keys`）→ 契约侧（`ShellCommand`）→ wire 侧的完整对应关系：
+
+| # | 键类别（配置来源） | `ShellCommand` 字段取值 | wire 变更 | 固件单键 `hold_deadline` | 续租行为 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 普通键（不在 `movement_keys`，也不在 `charge_keys`） | `movement=False`、`expect_hold_ms` 省略 | 沿用 1.3.1 `key_down` / `key_up`，无新字段 | 按下即 `now + 3000`（实际由 host 1200ms 提前收） | 无 |
+| 2 | 合法移动键（`keymap.movement_keys`） | `movement=True`、`expect_hold_ms` 省略 | `FLAGS.MOVEMENT=1`（新增 1 字节 `FLAGS`） | 按下同上；每次 `renew_hold` 推到 `now + 3000` | `hardware_shell` 500ms tick，直到 FSM 撤销移动意图 |
+| 3 | 蓄力键（`skills[].charge_keys` 命中） | `movement=False`、`expect_hold_ms=<技能声明值>`（>0，建议上限 8000） | `FLAGS.CHARGE=1` + `HOLD_MS(2B,LE)` | 按下即 `now + min(HOLD_MS + charge_grace_ms, 3000)`；之后每次续租推到 `now + 3000` | `hardware_shell` 500ms tick，直到 `expect_hold_ms` 用尽 |
+
+配置互斥校验：同一键不得同时出现在 `movement_keys` 与 `charge_keys`，加载期直接 `config.rejected`，避免"豁免语义"自相矛盾。
+
+**wire 是否新增字段：是，且属协议变更，与 `cmd_id` 同批次进入固件 1.4。**
+
+- `key_down` 的 payload 尾部追加 `FLAGS(1)`（bit0=`MOVEMENT`、bit1=`CHARGE`）+ `HOLD_MS(2,LE)`；帧头已有 `LEN`，结构不变，旧解析器读到多余字节即可忽略，但**语义上不理解为"兼容"**。
+- 新增命令类型 `renew_hold`：payload 仅 `key(1)`，复用 `cmd_id` 去重与 ACK 回显。
+- 若坚持"不新增字段"（严格 1.3.1）：固件没有 `FLAGS` / `HOLD_MS` / `renew_hold` 概念，则 `charge_keys` 与 `movement_keys` 只能退化为"声明式 tap 循环"（`key_down` + 固定 `key_up`），蓄力被压到 ≤3000ms 且无续命 —— 结论：**M3 决定走新增字段**，不牺牲蓄力能力。
+- 版本协商：`fw_version < 1.4` 时 host 不登记 `renewable`、完全不下发 `renew_hold`，`charge_keys` 一律压缩到 3000ms 内。
 
 关键约束：**豁免必须由指令显式声明**（`movement=True` 或 `expect_hold_ms>0`），安全壳不接受"隐式白名单"——避免某个键被加上白名单后永久不受保护。
 
@@ -393,7 +438,8 @@ magic(4) | version(2) | width(2) | height(2) | stride(2) | fmt(2)
 | --- | --- | --- | --- |
 | 扩展 `DIAG?` 字段 | 高 | 见 §3.7，只增字段不改既有位置 | 向后兼容 |
 | `cmd_id` 去重（含 8 位位图） | 高 | 需与 host 同时升级 | **协议变更**，需版本协商 |
-| `FW_KEY_HARD_MAX_MS` 硬上限 | 高 | 最后防线 | host 无感 |
+| `FW_KEY_HARD_MAX_MS` 硬上限 | 高 | 单键 3000ms 兜底；**不下调、不关闭**，>3s 蓄力靠 host 500ms `renew_hold` 续命（§3.5.1） | host 无感 |
+| `renew_hold` 命令 + `FLAGS` / `HOLD_MS` 字段 | 高 | N3 结论：必须新增，见 §3.5.2；帧结构不变（`LEN` 已够） | **协议变更**，与 `cmd_id` 同批次 |
 | 主动上报异常（看门狗/溢出） | 中 | 减少轮询依赖 | 需 host 支持未知帧忽略 |
 | `ENABLE_HW_ESTOP=1` 可选支持 | 低 | 需硬件接线：按钮一端接 GND、一端接指定引脚，内部上拉、低电平有效；按下后固件立即全松键并锁定至重新上电 | 默认关闭，需显式编译开关 |
 | 相对/绝对鼠标模式切换 | 中 | 绝对模式受 Windows 指针精度影响（见 §5 风险），需实机标定 | 描述符变更需重新烧录 |
@@ -497,12 +543,12 @@ class InterruptCapabilities:
 | 字段 | 类型 | 必填 | 作用（为什么必须有） |
 | --- | --- | --- | --- |
 | `cmd_id` | `int` (uint16) | 是 | 幂等键 + ACK 对齐；重发不放大副作用 |
-| `kind` | `Literal[...]` | 是 | 建议值：`key_down` / `key_up` / `key_tap` / `mouse_move` / `mouse_down` / `mouse_up` / `mouse_click` / `wheel` / `release_all` / `ping` / `diag`。把 `release_all`、`ping`、`diag` 升为一等公民，避免"伪按键"表达 |
+| `kind` | `Literal[...]` | 是 | 建议值：`key_down` / `key_up` / `key_tap` / `renew_hold` / `mouse_move` / `mouse_down` / `mouse_up` / `mouse_click` / `wheel` / `release_all` / `ping` / `diag`。把 `renew_hold`（§3.5.1）、`release_all`、`ping`、`diag` 升为一等公民，避免"伪按键"表达 |
 | `payload` | `dict` | 否 | 参数（键名、坐标 `x_norm/y_norm`、按钮、滚轮量） |
 | `ts_ms` | `int` | 是 | host 单调时钟；用于时延统计与"过期丢弃" |
 | `deadline_ms` | `int \| None` | 否 | **过期即丢弃**；防止暂停恢复后把 3 秒前的按键补偿性打出去 |
-| `expect_hold_ms` | `int` | 否 | `charge` 蓄力声明时长，安全壳按 `expect_hold_ms + grace` 放行；未声明即按 `hold_max` |
-| `movement` | `bool` | 否（默认 False） | 是否为合法移动键，参与 Longest-Hold 豁免；**必须显式声明** |
+| `expect_hold_ms` | `int` | 否 | `charge` 蓄力声明时长（`skills[].charge_keys` 命中时必填）；登记进 `renewable`，由 `hardware_shell` 500ms 续租至用尽，见 §3.5.2 |
+| `movement` | `bool` | 否（默认 False） | 是否为合法移动键（`keymap.movement_keys`），登记进 `renewable` 走续租而非固定 `hold_max`；**必须显式声明** |
 | `priority` | `int` | 否 | `release_all` 最高（建议 0），普通动作 100；队列满时按优先级驱逐 |
 | `expect_ack` | `bool` | 否 | `release_all`/`ping` 可为 False（best-effort） |
 | `generation` | `int` | 否 | 采集世代；坐标类指令与该帧 `generation` 不一致即拒绝（防 DPI/分辨率变化后错位） |
@@ -564,12 +610,13 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 
 | 改动 | 风险 | 失败表现 | 回滚方式 |
 | --- | --- | --- | --- |
-| 首选 DXGI 复制 | 独占/抢占模式下 `ACCESS_LOST` 频繁 | 采集断续、频繁 `L1` | 配置 `prefer_backend="bitblt"`（同时锁定 `L1`），或 `allow_backends=["bitblt","mss"]` |
+| 首选 DXGI 复制 | 独占/抢占模式下 `ACCESS_LOST` 频繁 | 采集断续、`degraded` 告警 | 配置 `prefer_backend="bitblt"`（告警 + 降频，**不锁安全等级**），或 `allow_backends=["bitblt","mss"]` |
 | 单槽覆盖策略 | 消费慢时丢帧（设计如此，非缺陷） | `step()` 看到帧间隔变大 | 无需回滚；调高 `max_frame_age_ms` 会牺牲实时性，不建议 |
 | 失焦即软暂停 | 频繁切窗导致"总是暂停" | 用户感觉程序不工作 | 可调 `human_input_window_ms` / 关闭 `refocus`；**不建议关闭失焦让权** |
 | DPI 感知声明 | 声明后所有窗口尺寸变物理像素，旧逻辑坐标失效 | 鼠标落点系统性偏移 | 移除 `SetProcessDpiAwarenessContext`（并接受模糊），同时 `L1` |
 | 固件 1.4（`cmd_id`） | 协议不兼容，新旧错配 | 指令全被 `unknown_cmd` | 保留 1.3.1 分支：`fw_version` 不匹配则走兼容模式（仅 `L1` 观察）；可烧回 #4 的 1.3.1 产物 |
-| `FW_KEY_HARD_MAX_MS` | 正常长按被误释放 | 蓄力技能被截断 | 调大上限或为 `charge` 显式声明 `expect_hold_ms`；**不建议关闭** |
+| `FW_KEY_HARD_MAX_MS` | 续租链断导致长按被固件兜底释放 | `reason=hard_max` 日志、蓄力被截断 | 排查 `renew_hold` 队列与串口丢包；调 `renew_gap_ms`（不调固件上限）。**上限不下调、不关闭** |
+| 蓄力续租开销 | 500ms 周期占用写队列带宽 | 高动作密度时挤占普通指令 | 续租优先级低于 `release_all`、高于普通动作；必要时把 `renew_gap_ms` 提到 700ms（仍 < 3000/2） |
 | 鼠标绝对模式 | Windows 指针精度/缩放导致非线性 | 点击偏移随屏幕位置变化 | 切换到相对模式（相对位移闭环校正）；或结合 `generation` 校验丢弃过期坐标 |
 | 外部测谎源接入 | 外部设备失控/误报 | 误暂停、误移动 | 断开即降级（§4.4）；`pointer_authority="fsm"` 强制本机唯一权威 |
 
@@ -580,8 +627,8 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 ## 8. 待确认问题（M0 评审时逐条拍板）
 
 1. `allow_refocus_foreground` 是否进入首个可用版本？（建议：进配置但不进 UI 首屏，默认关闭）
-2. 采集降级到 `bitblt`/`mss` 时是否**强制**锁定 `L1`？（本文建议强制；若产品要求"性能不足也要能跑"，则需定义"低可信运行模式"并由用户显式开启）
-3. 固件 1.4 是否允许一次性做协议不兼容升级？（建议：允许，但 host 必须支持 1.3.1 兼容分支）
+2. `charge` 分层标定（M3）：哪些技能需要 > 3s 蓄力、`expect_hold_ms` 上限定多少、`renew_gap_ms=500` 在实机丢包下是否够（见 §3.5.2）。
+3. 固件 1.4 是否允许一次性做协议不兼容升级？（建议：允许，但 host 必须支持 1.3.1 兼容分支；N3 已确认 `FLAGS`/`HOLD_MS`/`renew_hold` 必须新增）
 4. `interrupts` 的传输方式首选串口还是 TCP 共享内存？（取决于外部设备形态，需负责人确认）
 5. `pointer_authority` 默认值：`"fsm"` 还是 `"interrupt"`？（建议 `"fsm"`，外部源需显式夺权）
 6. 是否需要独立 supervisor 进程做"进程崩溃后释放硬件"双保险？（成本：串口独占引发重连逻辑）

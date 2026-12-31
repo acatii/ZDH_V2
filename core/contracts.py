@@ -145,6 +145,23 @@ def _as_int_pair(name: str, value: tuple[int, int]) -> tuple[int, int]:
     return pair
 
 
+def _as_mob_id_tuple(name: str, value: tuple[int, ...]) -> tuple[int, ...]:
+    """怪物 id 元组归一化：只接受非负整数、且不允许重复。
+
+    重复 id 会让下游“按 id 匹配目标”出现二义（同一只怪算两次命中），属于静默错误，
+    因此构造期直接拒绝，而不是悄悄去重。
+    """
+    ids = tuple(value)
+    for item in ids:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(f"{name} 只接受整数 id，非法元素: {item!r}")
+        if item < 0:
+            raise ValueError(f"{name} 的 id 必须非负，非法元素: {item!r}")
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{name} 不允许重复 id，实际 {ids!r}")
+    return ids
+
+
 # --------------------------------------------------------------------------------------
 # 采集 / 感知
 # --------------------------------------------------------------------------------------
@@ -165,11 +182,16 @@ class FramePacket:
 
 @dataclass(frozen=True, slots=True)
 class MobEntity:
-    """单只怪物的静态快照；detected_at 用于外部判断新鲜度。"""
+    """单只怪物的静态快照；detected_at 用于外部判断新鲜度。
+
+    ``x`` / ``y`` 允许为 ``None``：``None`` 表示**该维度不可信**（遮挡、贴边、半身出屏）。
+    这是刻意的类型收紧——下游忘判空会在算术处直接 ``TypeError``，而不是拿着半个坐标
+    静默算出个错落点。
+    """
 
     mob_id: int
-    x: float
-    y: float
+    x: float | None
+    y: float | None
     platform_id: int
     cls: str
     conf: float
@@ -355,6 +377,9 @@ class SkillKeySpec:
         object.__setattr__(
             self, "hold_ms_range", _as_int_pair("hold_ms_range", self.hold_ms_range)
         )
+        object.__setattr__(
+            self, "range_min_max", _as_float_pair("range_min_max", self.range_min_max)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,6 +433,9 @@ class SkillRequest:
     deadline_at: float | None = None
     reason: str = ""
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "target_mob_ids", _as_mob_id_tuple("target_mob_ids", self.target_mob_ids))
+
 
 @dataclass(frozen=True, slots=True)
 class SkillOutcome:
@@ -444,7 +472,9 @@ class ShellCommand:
     安全校验（构造期即拒绝，不留到运行期）：
     - ``charge_keys`` 必须 ⊆ ``desired_holds``：只有本指令真的按住的键才可能是 charge 语义；
     - ``hold_exempt_keys`` 必须 ⊆ ``charge_keys``：Longest-Hold 豁免只允许挂在 charge 语义上，
-      否则任何上层都能把任意键标成“豁免”从而绕过看门狗（这是最危险的越权路径）。
+      否则任何上层都能把任意键标成“豁免”从而绕过看门狗（这是最危险的越权路径）；
+    - ``pulses`` 的键不得与 ``desired_holds`` 重叠：同一键“既持续按住又定时脉冲”没有可判定语义，
+      安全壳无法解释，构造期直接拒绝。
     """
 
     cmd_id: int
@@ -463,11 +493,18 @@ class ShellCommand:
         holds = tuple(self.desired_holds)
         charge = tuple(self.charge_keys)
         exempt = tuple(self.hold_exempt_keys)
+        pulses = tuple(self.pulses)
         object.__setattr__(self, "desired_holds", holds)
-        object.__setattr__(self, "pulses", tuple(self.pulses))
+        object.__setattr__(self, "pulses", pulses)
         object.__setattr__(self, "charge_keys", charge)
         object.__setattr__(self, "hold_exempt_keys", exempt)
 
+        overlap = sorted({p.key for p in pulses} & set(holds))
+        if overlap:
+            raise ValueError(
+                "pulses 的键不得与 desired_holds 重叠（同一键既按住又脉冲没有可判定语义）: "
+                f"{overlap}"
+            )
         if not set(charge) <= set(holds):
             illegal = sorted(set(charge) - set(holds))
             raise ValueError(f"charge_keys 必须是 desired_holds 的子集，未按住的键: {illegal}")

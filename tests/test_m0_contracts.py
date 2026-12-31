@@ -24,9 +24,12 @@ from core.contracts import (
     EdgePrecondition,
     EdgeSpec,
     EdgeSummary,
+    KeyPulse,
+    MobEntity,
     ShellCommand,
     SkillKeySpec,
     SkillParamLedger,
+    SkillRequest,
     StepOutput,
     WorldSnapshot,
     WorldState,
@@ -420,3 +423,90 @@ def test_shell_command_accepts_bound_charge_exemption() -> None:
     assert cmd.charge_keys == ("skill",)
     assert cmd.hold_exempt_keys == ("skill",)
     assert set(cmd.hold_exempt_keys) <= set(cmd.charge_keys) <= set(cmd.desired_holds)
+
+
+# --------------------------------------------------------------------------------------
+# M0.1：N1 / N2 / T5
+# --------------------------------------------------------------------------------------
+
+
+def _skill_key_spec_kwargs() -> dict[str, object]:
+    return {
+        "key": "a",
+        "kind": "single",
+        "hold_mode": "tap",
+        "hold_ms_range": (30, 60),
+        "release_grace_ms": 10,
+        "direction": "front",
+        "range_min_max": (0.0, 240.0),
+        "combo_steps": 1,
+        "jump_attack_prob": 0.0,
+        "requires_mob": True,
+        "mp_cost": 10.0,
+        "cd_ms": 600,
+    }
+
+
+def test_skill_key_spec_range_min_max_normalized_and_validated() -> None:
+    kwargs = _skill_key_spec_kwargs()
+    kwargs["range_min_max"] = [0, 240]  # type: ignore[assignment]
+    spec = SkillKeySpec(**kwargs)  # type: ignore[arg-type]
+    assert spec.range_min_max == (0.0, 240.0)
+    assert isinstance(spec.range_min_max, tuple)
+
+    kwargs["range_min_max"] = (240.0, 0.0)
+    with pytest.raises(ValueError):
+        SkillKeySpec(**kwargs)  # type: ignore[arg-type]
+    kwargs["range_min_max"] = (0.0, 1.0, 2.0)
+    with pytest.raises(ValueError):
+        SkillKeySpec(**kwargs)  # type: ignore[arg-type]
+
+
+def _skill_request_kwargs() -> dict[str, object]:
+    return {
+        "request_id": 1,
+        "skill_id": "fire",
+        "spec": SkillKeySpec(**_skill_key_spec_kwargs()),  # type: ignore[arg-type]
+        "issued_at": 10.0,
+    }
+
+
+def test_skill_request_target_mob_ids_normalized_to_tuple() -> None:
+    kwargs = _skill_request_kwargs()
+    kwargs["target_mob_ids"] = [3, 1]  # type: ignore[assignment]
+    request = SkillRequest(**kwargs)  # type: ignore[arg-type]
+    assert request.target_mob_ids == (3, 1)
+    assert isinstance(request.target_mob_ids, tuple)
+
+
+@pytest.mark.parametrize("bad", [(1, 1), (-1,), (True,), ("3",), (3.0,)])
+def test_skill_request_rejects_illegal_target_mob_ids(bad: object) -> None:
+    kwargs = _skill_request_kwargs()
+    kwargs["target_mob_ids"] = bad
+    with pytest.raises(ValueError):
+        SkillRequest(**kwargs)  # type: ignore[arg-type]
+
+
+def test_mob_entity_xy_may_be_none_and_fails_loudly_downstream() -> None:
+    mob = MobEntity(mob_id=1, x=None, y=20.0, platform_id=1, cls="snail", conf=0.5, detected_at=1.0)
+    assert mob.x is None
+    assert mob.y == 20.0
+    # 忘判空的代价必须是立刻崩，而不是静默算出错误落点
+    with pytest.raises(TypeError):
+        _ = mob.x + 1.0  # type: ignore[operator]
+
+
+def test_shell_command_rejects_pulse_overlapping_held_key() -> None:
+    """同一键既持续按住又定时脉冲没有可判定语义，构造期必须拒绝。"""
+    with pytest.raises(ValueError):
+        ShellCommand(cmd_id=1, priority=1, desired_holds=("a",), pulses=(KeyPulse("a"),))
+
+
+def test_shell_command_allows_pulse_on_key_not_held() -> None:
+    cmd = ShellCommand(cmd_id=1, priority=1, desired_holds=("a",), pulses=(KeyPulse("b"),))
+    assert cmd.desired_holds == ("a",)
+    assert cmd.pulses[0].key == "b"
+    # 同一键重复脉冲是合法连击；只要它没被按住
+    combo = ShellCommand(cmd_id=2, priority=1, pulses=(KeyPulse("a"), KeyPulse("a", delay_ms=50)))
+    assert combo.desired_holds == ()
+    assert len(combo.pulses) == 2
