@@ -21,7 +21,7 @@ from perception.slow.buffs import (
     STATE_MAYBE_PRESENT,
     STATE_PRESENT,
 )
-from perception.slow.detector import MobDetector, build_mob_entity
+from perception.slow.detector import MobDetector, build_mob_detection, build_mob_entity
 from perception.slow.ui_mask import box_cover_ratio, build_ui_mask, center_in_mask, filter_boxes
 from perception.slow.worker import MAX_RATE_HZ, MIN_RATE_HZ, SlowLane
 from perception.snapshot import MobView, Reason
@@ -150,6 +150,35 @@ def test_mob_entity_never_carries_world_coordinates() -> None:
     assert entity.detected_at == 12.5 and entity.conf == pytest.approx(0.74)
 
 
+def test_mob_detection_carries_screen_bbox_and_anchor() -> None:
+    """屏幕事实：bbox 为客户区像素，anchor_px 固定取脚点 (cx, y2)。"""
+    detection = build_mob_detection(
+        mob_id=3, cls="snail", conf=0.74, bbox=(612.0, 421.0, 658.0, 470.0), track_id=5
+    )
+    assert detection.bbox == (612.0, 421.0, 658.0, 470.0)
+    assert detection.anchor_px == (pytest.approx(635.0), pytest.approx(470.0))
+    assert detection.track_id == 5 and detection.platform_id == -1
+
+
+def test_mob_detection_rejects_degenerate_bbox() -> None:
+    with pytest.raises(ValueError, match="bbox"):
+        build_mob_detection(mob_id=1, cls="snail", conf=0.5, bbox=(10.0, 20.0, 10.0, 30.0))
+
+
+def test_mob_view_pairs_entities_with_detections() -> None:
+    entity = build_mob_entity(mob_id=3, cls="snail", conf=0.74, detected_at=12.5)
+    detection = build_mob_detection(mob_id=3, cls="snail", conf=0.74, bbox=(0.0, 0.0, 8.0, 10.0))
+    view = MobView(
+        mobs=(entity,),
+        detections=(detection,),
+        source_seq=9,
+        source_captured_at=12.5,
+        produced_at=12.52,
+    )
+    assert [mob.mob_id for mob in view.mobs] == [item.mob_id for item in view.detections]
+    assert view.age_ms(12.55) == pytest.approx(50.0, abs=1.0)
+
+
 # ---------------------------------------------------------------------- 慢线线程
 
 
@@ -167,6 +196,9 @@ class _StubDetector:
         return (
             MobView(
                 mobs=(),
+                detections=(
+                    build_mob_detection(mob_id=1, cls="snail", conf=0.8, bbox=(10.0, 20.0, 30.0, 40.0)),
+                ),
                 source_seq=source_seq,
                 source_captured_at=captured_at,
                 produced_at=now,
@@ -219,6 +251,7 @@ def test_slow_lane_publishes_latest_only(calib: Calib) -> None:
             time.sleep(0.01)
         view = lane.latest()
         assert view is not None and view.backend == "stub"
+        assert view.detections and view.detections[0].anchor_px == (pytest.approx(20.0), pytest.approx(40.0))
         first_seq = view.source_seq
         time.sleep(0.15)
         later = lane.latest()

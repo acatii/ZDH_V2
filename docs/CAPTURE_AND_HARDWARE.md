@@ -168,6 +168,25 @@ class FrameSource(Protocol):
 | `ACCESS_LOST` | UAC 安全桌面 / 全屏独占切换 / 显示模式变更 | 立即 `recovering` 重建（见 §1.7） |
 | 稀疏采样判定为黑（16×16 网格下采样，平均亮度 < 阈值 8/255，且方差极低） | 疑似黑屏 | `black_suspect=True`；连续 `black_consecutive`（默认 3）帧仍黑 → `L1` 软暂停 + 报警（不是直接退出） |
 | 采集成功但目标窗口尺寸为 0 / `IsIconic` | 最小化 | `Frame` 标记 `client_rect` 无效，直接进 `L1`（见 §2） |
+| 目标窗口句柄失效（`IsWindow(hwnd)==0`：窗口被销毁、客户端退出、崩溃） | **目标消失** | `TARGET_GONE` → `L1` 软暂停 + 全松键；**不重建、不降级**（见 §1.7） |
+| 目标进程已退出（`OpenProcess` + `GetExitCodeProcess` 判死） | **目标消失** | 同上；这是防御性判定，覆盖句柄复用 / 销毁未完成的极短窗口期 |
+
+**"目标消失"与"链路丢失"必须分开**（本私服掉线就是进程直接消失）：
+
+- `LOST`（`ACCESS_LOST` 等）是"我的链路坏了"，重建/降级有意义，因此走 §1.7 的降级链；
+- `TARGET_GONE` 是"要采的东西没了"，换哪个后端都采不到同一个目标，重建/降级纯属浪费。
+  若把它当 `LOST` 处理，3 次重建失败后整条链被打死并落 `L2`（一次掉线要人工复位），
+  且目标回来后还要等 `min_dwell_s`(10s) + `upgrade_confirm_count`(3 次) 才可能回切；
+- 因此 `TARGET_GONE` 的处置固定为三步：**抬触发源（`L1`）→ 作废旧帧与旧几何 → 目标回来后
+  强制重建一次（`generation+1`）**。
+
+检出路径有三层，任何一层命中都算检出（全部只读，无抢焦点/无提权）：
+
+| 层 | 位置 | 手段 | 检出延迟 |
+| --- | --- | --- | --- |
+| 1 | 各后端 `grab` 前 | `IsWindow` + `OpenProcess`（pid 在 `open` 时缓存） | ≈ 1 帧（16ms） |
+| 2 | `CaptureCore.poll_target` | 同上 + `find_window` 重新定位，周期 `target_poll_ms`（默认 100ms） | ≤ 100ms |
+| 3 | `CaptureCore._seed_target` | `open`/降级/回切成功后记录句柄与 pid，供前两层比对 | 事件驱动 |
 
 亮度的稀疏采样必须复用同一张池化降采样缓冲，成本目标 < 0.2ms。
 
@@ -181,6 +200,10 @@ class FrameSource(Protocol):
 2. 目标窗口尺寸变化、`WM_DISPLAYCHANGE`、显示器插拔、DPI 变化（`GetDpiForWindow` 返回值变化）。
 3. 输出编号变化（窗口被拖到另一台显示器）。
 4. 连续 `grab` 失败 `N=3` 次。
+
+**不属于重建触发条件**：`TARGET_GONE`（窗口/进程消失）。它既不重建也不降级，只抬 `L1`
+（见 §1.6）；目标回来后由监督器**强制重建一次**（`generation+1`），把后端缓存的旧句柄、
+旧几何、旧像素缓冲一次性作废。
 
 **重建流程**：
 
@@ -243,6 +266,7 @@ magic(4) | version(2) | width(2) | height(2) | stride(2) | fmt(2)
 | 真人动键鼠 | `GetLastInputInfo()` 时间戳距今 < `human_input_window_ms`（默认 800ms），且不处于本机 HID 的"自注入豁免窗" | 100ms | `L1` | 见 §2.3 设备来源区分 |
 | 真人按 Esc / 暂停热键 | `GetAsyncKeyState` 高频采样 | 50ms | `L2` | `Esc` 一旦按下即硬暂停，需人工恢复 |
 | 窗口最小化 | `IsIconic(target_hwnd)` | 100ms | `L1` | 最小化时 DXGI 裁剪区会变成桌面其它内容，禁止采信 |
+| **目标窗口/进程消失** | 每帧 `IsWindow(hwnd)` + `OpenProcess`/`GetExitCodeProcess` 存活判定；100ms `find_window` 兜底重新定位 | 每帧 + 100ms | `L1` | 私服掉线/客户端崩溃/玩家关窗：**立刻全松键**；不进降级链，目标回来后强制重建（§1.6）；普通键不会被一直按着 |
 | 黑屏/冻结 | §1.6 规则 | 每帧 | `L1` → 持续则 `L2` | 连续 3s 仍黑屏升 `L2` |
 | 分辨率/DPI 突变 | `WM_DISPLAYCHANGE` + `GetDpiForWindow` + `client_rect` 比对 | 事件 + 100ms 兜底轮询 | `L1` | 需等画面连续 K=3 帧尺寸一致后才允许恢复 |
 | 采集降级到"可见性依赖"后端 | `supervisor` 通知 | 事件 | **不落级**（仅告警 + 降频至 `degraded_fps` + `pause_frame_age_ms` 放宽到 400ms） | M0 拍板：降级本身不暂停；见 §1.4 |
@@ -650,11 +674,11 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 | `capture/registry.py` | 后端注册表、按 `(priority, 白名单序)` 排序、探测隔离、`build_default_registry()` | 完成 |
 | `capture/supervisor.py` | `measure_luma`/`is_black_surface`、`CaptureCore`（纯逻辑）、`CaptureService`（线程壳 + `core.slots.LatestSlot`） | 完成 |
 | `capture/safety.py` | L0~L3 状态机、`Trigger` 固定分级、动作编排（升档首动作必为 `RELEASE_ALL`）、拉回前台闸门 | 完成 |
-| `capture/win32.py` | 窗口定位、客户区物理矩形、DPI、前台/最小化、`GetLastInputInfo`、GDI/DC 声明 | 完成（只读，无抢焦点调用） |
+| `capture/win32.py` | 窗口定位、客户区物理矩形、DPI、前台/最小化、`GetLastInputInfo`、**目标存活探测（`check_target`/`process_alive`/`window_pid`）**、GDI/DC 声明 | 完成（只读，无抢焦点调用） |
 | `capture/backends/dxgi.py` | ctypes 直调 D3D11 + Desktop Duplication（无第三方依赖） | 完成，实机验证（见 9.3） |
 | `capture/backends/gdi.py` | `BitBltSource`（次选）、`PrintWindowSource`（兜底，带 120ms 放弃超时） | 完成，BitBlt 实机验证 |
 | `capture/backends/mss.py` | 可选依赖兜底 | 完成，探测验证 |
-| `capture/backends/fake.py` | 脚本化假源（黑屏/失焦/掉帧/分辨率/DPI/失败/丢失/抛异常） | 完成 |
+| `capture/backends/fake.py` | 脚本化假源（黑屏/失焦/掉帧/分辨率/DPI/失败/丢失/**目标消失**/抛异常） | 完成 |
 | `tests/test_m1_capture_*.py` | 帧与判据、状态机、监督器、服务线程、Windows 实机冒烟（不可用即 skip） | 完成，全绿 |
 
 ### 9.2 与本文档的对应关系（实现取舍）
@@ -666,6 +690,7 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 | §1.4 降级不锁 L1 | `_degrade` 只做告警 + 降频（`degraded_fps`）+ `pause_frame_age_ms` 放宽；不触碰安全等级 |
 | §1.6 无新帧≠黑屏 | `GrabStatus.NO_NEW_FRAME` → 复用上一帧：`captured_at` 不变、`content_seq` 不变、`stale=True`、`frame_seq+1` |
 | §1.7 重建/回退 | `_recover`（原地重建，`generation+1`，作废旧帧）→ 3 次失败 `_degrade`；回切需 `min_dwell_s` + 连续 3 次探测成功 |
+| §1.6 目标消失 | `GrabStatus.TARGET_GONE`（窗口句柄失效 / 进程退出）→ `_mark_target_missing`：抬 `TARGET_GONE`、作废旧帧与旧几何、**不动** `generation`/`rebuild_attempts`/降级链；目标回来 `poll_target` 重新定位后 `_recover(force=True)` |
 | §2 让权分级 | `SafetyStateMachine` 纯逻辑；`CaptureService` 每轮把 `core.triggers` 对齐进状态机，动作进队列由上层执行 |
 | §3 硬件安全壳 | 不在 capture 内实现（属 `hardware_shell`）；capture 只产出 `RELEASE_ALL` 动作 |
 
@@ -682,8 +707,24 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 | mss | 探测可用 | 未做逐帧抓取验证 |
 | 亮度判据 | 桌面 ~246 / 纯黑 0 | 阈值 8 有效 |
 
-实测踩坑（已修正，留档避免复发）：
+**目标消失检出实测**（同一台机器，2026-12-31，`tests/test_m1_capture_target_gone.py` 实机用例）：
 
+方法与边界：真实游戏客户端不在本机，且**不允许拿用户的客户端做销毁实验**，因此实机用例改为
+"真子进程 + 真窗口 + 真 BitBlt 后端"：子进程用 `CreateWindowExW` 建一个可见窗口并泵消息，
+父进程用 `BitBltSource(window_title_keyword=<该窗口标题>)` 正常采帧，然后 `TerminateProcess`
+杀掉子进程（= 游戏进程直接消失），观察检出与安全动作。被销毁的是测试自己创建的子进程。
+
+| 项 | 实测值 | 备注 |
+| --- | --- | --- |
+| 采到目标窗口帧 | 成功 | BitBlt 窗口模式，`NEW_FRAME` |
+| 杀进程后检出所需帧数 | **1 帧** | 下一帧即 `GrabStatus.TARGET_GONE`（`bitblt: 目标窗口已销毁（句柄失效）`） |
+| DXGI 同一场景 | **1 帧** | `dxgi: 目标窗口已销毁（句柄失效）`；这是最关键的回归点——DXGI 复制的是显示器，缺这条检查会**一直产出桌面帧且不报任何触发源** |
+| 监督器轮询兜底检出 | **1 轮**（`target_poll_ms=50ms`） | 后端不上报时由 `poll_target` 独立检出 |
+| 降级链 | 未降级 | `backend` 仍为 `bitblt`，`generation` 不变，无 `SOURCE_LOST` |
+| 安全动作 | `L1` 软暂停 | 动作序列首个为 `RELEASE_ALL`，`trigger=target_gone` |
+| `WINDOW_GONE` / `PROCESS_GONE` 分支 | 均命中 | 前者由 `IsWindow` 判、后者由"有效窗口 + 已退出 pid"构造验证 |
+
+实测踩坑（已修正，留档避免复发）：
 1. **`DXGI_OUTPUT_DESC` 字段顺序**：SDK 中 `DeviceName[32]` 在**最前**，RECT 在其后。按直觉把 RECT 放首位会读到位移 32 字节的垃圾坐标（当时读到 `6029404,...`），窗口裁剪偏移会全错。以 `dxgi.h` 原文为准，不靠记忆。
 2. **void 返回的 COM 方法不能判返回值**：`ID3D11Texture2D::GetDesc`、`CopyResource`、`Unmap`、`ReleaseFrame` 均返回 void，用 `HRESULT` 比较会把成功当失败（当时全是 `Texture2D::GetDesc 失败`）。只能靠"结构体是否被填"判定。
 3. `D3D11_CPU_ACCESS_READ = 0x20000`（不是 0x10000）；vtable 索引以 SDK 头文件 `DECLSPEC_XFGVIRT` 顺序逐条核对（`DuplicateOutput` 实为索引 22）。
@@ -696,6 +737,7 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 | **`ACCESS_LOST` 重建时序**（UAC 弹窗、全屏独占切换） | 需要人工触发安全桌面 | 手动切 UAC/Ctrl+Alt+Del 观察 `generation` 自增与恢复耗时 |
 | **PrintWindow 真实窗口** | 无窗口可打；仅验证了"无窗口退化为整屏 BitBlt"与超时放弃代码路径 | 用 D3D 客户端与普通 GDI 窗口各测一次，记录白屏率 |
 | **最小化 / 失焦触发链路** | 假源覆盖了逻辑，真机未跑 | 切窗/最小化各一次，确认 L1 + `RELEASE_ALL` 首动作 |
+| **真实客户端"掉线即进程消失"** | 本机无游戏客户端；实机实验用的是自建子进程窗口，未对真实客户端做销毁实验 | 用真实客户端跑一次掉线：确认 `TARGET_GONE`、`L1`、全松键，并核对目标回来后的重建与 `generation` 自增 |
 | **多显示器 / 负坐标 / 2.0 DPI** | 单屏 100% 缩放 | 接第二屏、切 150%/200% 各跑一次 |
 | **HDR / 10bit 输出** | 本机未开 HDR；代码显式拒绝非 `B8G8R8A8` | 开 HDR 后应得到 `CaptureOpenError`（明确失败而非花屏） |
 | **双机采集卡 / 共享内存源** | M4 才落地 | 按 §1.8 注册 `backend="external"` 即可插入 |
@@ -717,6 +759,8 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 | M1-3 黑屏保护 | `step(FakeOp.BLACK, times=N)`（真像素全黑，走亮度判据） |
 | M1-7 让权/失焦 | `step(FakeOp.FOCUS_LOST)` / `step(FakeOp.FOCUS_BACK)` |
 | M1-9 掉帧与重建 | `step(FakeOp.DROP)`（`NO_NEW_FRAME`）、`step(FakeOp.FAIL)`、`step(FakeOp.LOST)`、`step(FakeOp.RAISE)` |
+| 目标消失（窗口销毁/句柄失效） | `step(FakeOp.WINDOW_GONE)` → `GrabResult.target_gone` |
+| 目标消失（进程退出） | `step(FakeOp.PROCESS_GONE)` → `GrabResult.target_gone`（与真实后端同一条 `TARGET_GONE` 路径） |
 | 分辨率/DPI 突变 | `step(FakeOp.RESIZE, width=…, height=…)`、`step(FakeOp.DPI_CHANGE, dpi=1.5)` |
 
 ---
@@ -728,3 +772,83 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 | v0.1-draft | 2026-12-31 | M0 初稿：FrameSource 契约与降级链、输入让权、硬件安全壳、interrupts 抽象、contracts 补充建议、旧固件资料清单 |
 | v0.2-draft | 2026-12-31 | M0 拍板落地：①兜底后端降级不再强制锁 `L1`，改告警 + 降频 + 放宽 `pause_frame_age_ms`，判据为实测帧率/黑屏/失焦（§1.4/§1.7/§2.2/§7）；②保留固件 3000ms 硬上限，>3s 蓄力由 host 500ms `renew_hold` 续命（§3.5/§3.5.1）；③新增 N3 `charge_keys` ↔ `movement/expect_hold_ms` 协议映射表与 wire 字段结论（§3.5.2） |
 | v0.3-draft | 2026-12-31 | M1 落地记录：新增 §9 实现附注（文件清单、实现取舍、实机实测 6.7ms/13.8ms、两个实机踩坑、未验证项、`FramePacket` 契约缺口、fake 注入映射）；采集代码见 `capture/`，测试见 `tests/test_m1_capture_*.py` |
+| v0.4-draft | 2026-12-31 | ①新增"目标消失"处置：`GrabStatus.TARGET_GONE` / `Trigger.TARGET_GONE`(L1) / `win32.check_target`，目标消失**不进降级链**、旧帧作废、回来后强制重建（§1.6/§1.7/§2.2/§9）；②新增 §11 固件参考实现差异清单（只读对照 `docs/reference/firmware/leonardo_hid.ino`，未改固件参考文件） |
+
+---
+
+## 11. 附录 A：固件参考实现与本文档的差异清单（只读对照）
+
+对照对象：`docs/reference/firmware/leonardo_hid.ino`（**只读，未做任何修改**），`FW_VERSION = "1.3.1"`（第 24 行）。
+方法：逐条比对本文档 §3（硬件安全壳与固件演进）与 §4（`ShellCommand` 指令种类）的描述与该文件的实际行为。
+性质说明：**一致** = 文档与固件相符；**缺失** = 文档描述的能力固件没有（属计划/演进）；**冲突** = 文档把它当作"现状"但固件不是这样。
+
+### 11.1 版本与链路基线
+
+| 文档条目 | 文档描述 | 固件 1.3.1 实际 | 性质 |
+| --- | --- | --- | --- |
+| §3.1 版本号 | 固件 1.3.1 | `const char FW_VERSION[] = "1.3.1"` | 一致 |
+| §3.1 看门狗 | 400ms 无合法帧则全松键 | `HOST_TIMEOUT_MS = 400`，超时 `releaseEverything()` | 一致 |
+| §3.1 `ENABLE_HW_ESTOP` | 0（无物理急停） | `#ifndef ENABLE_HW_ESTOP / #define 0` | 一致 |
+| §3.1 `DIAG?` | 健康查询存在 | 存在（第 285 行分派、`reportDiag()`） | 一致（**字段不符**，见 11.3） |
+| §3.2 波特率 | 文档未写 | `SERIAL_BAUD = 115200` | 缺失（文档未记录） |
+| §3.2 单行长度 | 文档未写 | `LINE_MAX = 32`（超长整行丢弃并回 `E:overflow`） | 缺失（文档未记录硬限制） |
+
+### 11.2 下行命令（host → 固件）
+
+| 文档写的命令 | 固件实际命令 | 性质 |
+| --- | --- | --- |
+| 二进制帧 `MAGIC(1)`+`LEN(1)`+`TYPE(1)`+`CMD_ID(2)`+`PAYLOAD(n)`+`CRC16(2)` | **ASCII 文本行，`\n` 结尾**：`D:<key>` / `U:<key>` / `P:<key>:<ms>` / `R` / `H` / `V` / `DIAG?`；无魔数、无 `LEN`（行尾即边界）、无 `CRC` | **冲突**（文档 §3.2 写"建议格式"，但 §3.3/§3.4 又按已有 `cmd_id` 展开） |
+| `key_down` / `key_up` | `D:<key>` / `U:<key>` | 语义一致，**格式不同** |
+| `key_tap` | `P:<key>:<ms>`（固件侧非阻塞脉冲，到期自释放，`10~1500ms` 钳制） | 语义近似，**无 ACK** |
+| `release_all` | `R`（回 `OK:R`，并清空全部脉冲） | 一致 |
+| `ping` | `H`（**不回包**，仅刷新 `lastHostMsgMs`） | **冲突**：文档 §3.2/§3.6 要求 `PONG(uptime_ms)`，固件无任何 pong |
+| `hello` | **不存在**（§3.6"收 `ping`/`hello` 方可恢复"无从实现） | **缺失** |
+| `renew_hold` | **不存在**（§3.5.1 整节无对应实现） | 缺失（文档已声明属 1.4） |
+| `diag` | `DIAG?` | 一致（字段不同） |
+| `mouse_move` / `mouse_down` / `mouse_up` / `mouse_click` / `wheel` | **完全不存在**：`Mouse` 只在 `releaseEverything()` 里 `Mouse.release(LEFT/RIGHT/MIDDLE)`，没有任何移动/点击命令 | **缺失（P0 级）**：§2.5 "由 `hardware_shell` 转 HID 绝对坐标"在 1.3.1 上无法实现 |
+| 版本协商 `hw_version` / `fw_version` | 固件支持 `V` → 回 `V:<major>.<minor>.<patch>` | 一致（文档 §3.8 提到 `hw_version`，但未记录 `V` 命令本身） |
+| `cmd_id`（§0.3 全局原则、§3.3 去重位图） | **不存在**：无 `cmd_id` 字段、无 `last_acked_id`、无 8 位位图、无 `duplicate` 状态 | 缺失（§3.1 已承认"无 `cmd_id`"，但 §0.3 与 §3.3 写成了通用原则，易误读为已具备） |
+
+### 11.3 上行与字段（固件 → host）
+
+| 文档写的上行 | 固件实际 | 性质 |
+| --- | --- | --- |
+| `ACK(cmd_id, status, key_mask)` | **不存在**；只有 `OK:R`（仅 `R` 命令回）、`E:key`、`E:proto`、`E:unknown`、`E:overflow`、`E:pulse_full`、`E:physical_estop` | **冲突**：文档的"重发 + ACK 超时 50ms"整条链路无回包可依 |
+| `PONG(uptime_ms)` | 不存在（`H` 静默） | **冲突** |
+| `DIAG` 响应字段：`fw_version` / `uptime_ms` / `watchdog_trips` / `last_cmd_id` / `key_mask` / `queue_depth` / `uart_error_count` / `estop_engaged` / `reject_reason` | 实际一行：`DIAG fw=… hw_estop=… d2_raw=… fw_wd=… up_ms=… pulses=…` | **冲突**：9 个字段里只有 `fw_version`↔`fw`、`uptime_ms`↔`up_ms` 语义对应（名字也不同）；`watchdog_trips`/`last_cmd_id`/`key_mask`/`queue_depth`/`uart_error_count`/`estop_engaged`/`reject_reason` **全部没有**；反过来固件多出 `d2_raw`、`fw_wd`、`pulses` 三个文档未列字段 |
+| 主动上报"看门狗触发" | **刻意不上报**：看门狗分支源码注释明确"此处不打印任何调试信息：主机疑似已死时写串口可能阻塞" | **冲突**（文档 §3.2/§3.6 要求主动上报 + 计数） |
+| 主动上报"串口溢出/未知命令" | `E:overflow`、`E:unknown` 有 | 一致 |
+
+### 11.4 看门狗与计时（最关键的一组差异）
+
+| 文档描述 | 固件实际 | 性质 |
+| --- | --- | --- |
+| 固件 400ms 无合法帧 → 全松键 + **进入 safe 状态（收 `ping`/`hello` 方可恢复）** | 400ms 静默 → `releaseEverything()` 一次；**没有 safe 锁定态**：下一条任意合法行（含 `D:`/`P:`）立即照常执行 | **冲突**：恢复条件被写严了，实际是"任何合法帧即恢复" |
+| `watchdog_trips += 1` 记录在 `DIAG?` | 无计数器；`DIAG` 的 `fw_wd` 只是**当前锁存位**（0/1），触发次数无法累计 | **冲突** |
+| 单键级 `hold_deadline` + `FW_KEY_HARD_MAX_MS = 3000`（"不可下调、不可关闭"） | **不存在单键计时**。只有脉冲 `P:` 的 `[PULSE_MIN_MS=10, PULSE_MAX_MS=1500]` 钳制；`D:` 按下的键由 host 负责松开 | **冲突（高风险）**：见 11.5 |
+| `renew_hold` 500ms / "3000ms 窗口 / 6 次机会" | 无单键窗口，续租概念不成立 | 缺失（1.4 计划） |
+| 最多并行脉冲数 | `MAX_PULSES = 8`；队列满 → **立即释放该键**并回 `E:pulse_full`（绝不排队、不允许卡键） | 缺失（文档未记录） |
+| `FLAGS(MOVEMENT/CHARGE)` + `HOLD_MS(2B,LE)`（§3.5.2） | 不存在 | 缺失（文档已声明属 1.4） |
+
+### 11.5 由差异直接推出的风险（需 M3 决策，本轮不改固件）
+
+1. **"卡键无上限"**：文档 §3.5 的最后一层兜底（固件单键 3000ms 强松）在 1.3.1 里**不存在**。
+   只要 host 还在发 `H`（保住 400ms 链路看门狗）、但续租/收口逻辑自身出问题，被 `D:` 按下的键
+   可以**无限期按着**。当前唯一可靠的兜底是 host 侧的 `key_hold_max_ms`（1200ms）与 `safe_release`。
+   → 结论：在固件补 `FW_KEY_HARD_MAX_MS` 之前，**host 侧业务级长按保护必须视为不可关闭**。
+2. **鼠标能力缺口**：1.3.1 无鼠标移动/点击命令，凡依赖鼠标落点的技能在真机上无法落地；
+   若 M3 的实机联调走鼠标路径，必须先升固件（新增命令，属协议变更）。
+3. **无 `cmd_id` / 无 ACK**：重发只能靠"业务幂等"（`R`/`H`/`DIAG?` 天然幂等），`P:` 重发会
+   延长脉冲（同键续期而非重复占用槽位），但**无法判定"是否已执行"**。文档 §3.3 的
+   `duplicate`/`last_acked_id` 语义在 1.3.1 上不可实现。
+4. **`P:` 上限 1500ms**：>1.5s 的蓄力无法用单条 `P:` 表达；1.3.1 上只能"host 侧定时补发"或
+   改用 `D:`/`U:` 组合——后者没有固件兜底（见风险 1）。
+5. **`DIAG?` 字段名不同**：host 解析必须按 `fw=` / `up_ms=` / `fw_wd=` / `pulses=` 实现，
+   不能按文档 §3.7 的 `key=value` 列表名实现，否则会全部解析失败（且 `fw_wd` **不是**触发次数）。
+
+### 11.6 与"契约"层面的差异（不改 `core/`，仅登记）
+
+- 文档 §3.7/§4 的 `DIAG` 字段与 `ShellHealth` 字段（`last_cmd_id`/`watchdog_trips`/`uart_error_count`…）
+  在 1.3.1 上**全部取不到真值**，只能由 host 侧自算（例如 `watchdog_trips` 用"400ms 内无 pong 的次数"近似）。
+- 固件现有的 `V:` 回包是**唯一**可用的版本协商手段，`hw_version` 之名不存在。
+

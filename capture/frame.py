@@ -149,6 +149,20 @@ class GrabStatus(str, Enum):
     LOST = "lost"
     """链路已断（``DXGI_ERROR_ACCESS_LOST`` 等）→ 立即重建，重建失败即降级。"""
 
+    TARGET_GONE = "target_gone"
+    """**目标本身消失**：窗口句柄失效 / 窗口被销毁 / 目标进程已退出。
+
+    与 ``LOST`` 的关键区别（这条区别决定了私服掉线时按键会不会被一直按着）：
+
+    - ``LOST`` 是"我的链路坏了"，重建/降级**有意义**，因此累计次数走降级链；
+    - ``TARGET_GONE`` 是"要采的东西没了"，重建与降级**毫无意义**（换哪个后端都采不到），
+      因此必须立刻上报安全触发并**暂停重建/降级**，等目标回来后由监督器强制重建一次。
+
+    若把目标消失当成 ``LOST`` 处理，结果是：连续 3 次重建失败后整条降级链被打死并落
+    ``L2`` 硬暂停——对一个"关掉客户端就会发生"的日常事件来说代价过高，且目标回来后要等
+    10s 停留 + 3 次探测才可能回切。
+    """
+
 
 @dataclass(frozen=True, slots=True)
 class RawFrame:
@@ -205,6 +219,11 @@ class GrabResult:
     def lost(cls, error: str, hresult: int | None = None) -> "GrabResult":
         """链路丢失，需要重建。"""
         return cls(status=GrabStatus.LOST, error=error, hresult=hresult)
+
+    @classmethod
+    def target_gone(cls, error: str = "目标窗口/进程已消失") -> "GrabResult":
+        """目标窗口或进程已消失：立即软暂停，**不重建、不降级**。"""
+        return cls(status=GrabStatus.TARGET_GONE, error=error)
 
 
 # --------------------------------------------------------------------------------------

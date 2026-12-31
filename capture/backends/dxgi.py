@@ -9,6 +9,8 @@
 - ``DXGI_ERROR_ACCESS_LOST`` → ``LOST``：UAC 安全桌面、全屏独占切换、显示模式变更等，
   必须重建（关闭后重新 DuplicateOutput）；
 - 输出尺寸变化（分辨率/显示器切换）→ ``LOST``，强制重建并让 ``generation`` 自增；
+- 目标窗口句柄失效 / 目标进程退出 → ``TARGET_GONE``：桌面照样出帧，**必须靠这条检查**才能
+  发现"游戏没了"，否则会拿着桌面画面继续按键（私服掉线即此场景）；
 - 非 B8G8R8A8 格式（HDR/10bit）当前不支持，直接返回 ``FAILED`` 并说明原因，绝不猜格式。
 
 实现说明：本模块用 ctypes 直调 COM（不引入第三方依赖）。vtable 索引由 Windows SDK
@@ -241,6 +243,7 @@ class DxgiSource:
         self._out_height = 0
         self._format = 0
         self._hwnd = 0
+        self._pid = 0
         self._opened = False
         self._last_error: str | None = None
         self._rebuild_count = 0
@@ -361,12 +364,14 @@ class DxgiSource:
                     "HDR/10bit 需关闭 HDR 或在 M3 补格式转换"
                 )
             self._hwnd = 0
+            self._pid = 0
             if cfg.window_title_keyword or cfg.window_class:
                 self._hwnd = w32.find_window(cfg.window_title_keyword, cfg.window_class)
                 if not self._hwnd:
                     raise CaptureOpenError(
                         f"dxgi: 未找到目标窗口 keyword={cfg.window_title_keyword!r}"
                     )
+                self._pid = w32.window_pid(self._hwnd)
             self._opened = True
             self._last_error = None
         except Exception:
@@ -412,8 +417,15 @@ class DxgiSource:
         try:
             if not self._opened or not self._dupl or not self._context:
                 return GrabResult.failed("dxgi: 未 open")
-            if self._hwnd and not w32.is_window(self._hwnd):
-                return GrabResult.lost("dxgi: 窗口句柄失效")
+            # 目标存活：DXGI 复制的是**显示器**，目标窗口消失时桌面照样出帧，
+            # 因此这条检查是"游戏进程直接消失"唯一可靠的检出点（缺了它就会一直按着键）。
+            target = w32.check_target(self._hwnd, self._pid)
+            if target is w32.TargetStatus.WINDOW_GONE:
+                self._last_error = "dxgi: 目标窗口已销毁（句柄失效）"
+                return GrabResult.target_gone(self._last_error)
+            if target is w32.TargetStatus.PROCESS_GONE:
+                self._last_error = f"dxgi: 目标进程已退出 pid={self._pid}"
+                return GrabResult.target_gone(self._last_error)
 
             frame_info = DXGI_OUTDUPL_FRAME_INFO()
             resource = ctypes.c_void_p()
@@ -477,6 +489,9 @@ class DxgiSource:
 
                 crop = self._crop_rect()
                 if crop is None:
+                    if self._hwnd and not w32.is_window(self._hwnd):
+                        self._last_error = "dxgi: 目标窗口已销毁（裁剪区失败）"
+                        return GrabResult.target_gone(self._last_error)
                     return GrabResult.failed("dxgi: 目标窗口不在该输出范围内")
 
                 mapped = D3D11_MAPPED_SUBRESOURCE()

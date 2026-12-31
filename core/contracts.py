@@ -591,6 +591,16 @@ class ReplayRecord:
         reasons = tuple(self.dirty_reasons)
         object.__setattr__(self, "dirty_reasons", reasons)
 
+        # 空指纹等于“不知道这条样本是在哪套物理参数下产生的”，落盘后无法归桶也无法复现，
+        # 因此在这里直接拒绝。未接线期间正确做法是**不产生 ReplayRecord**（由 runtime 分流）。
+        signature = self.physics_signature
+        if not isinstance(signature, str) or not signature.strip():
+            raise ValueError(
+                f"ReplayRecord.physics_signature 必须是非空字符串，实际 {signature!r}；"
+                "物理未接线时不得生成 ReplayRecord（由 runtime 落盘入口跳过 replay_v2）"
+            )
+        object.__setattr__(self, "physics_signature", signature.strip())
+
         # 脏标记与原因是同一件事的两面：不能有脏样本没原因，也不能有原因却是干净样本。
         # 这两条一旦失守，consolidator 侧就无法判断“这条回放能不能进长期库”。
         if self.dirty and not reasons:

@@ -60,6 +60,7 @@ class _GdiSourceBase:
         self._cfg = cfg
         self._pool = BufferPool(cfg.buffer_pool_size)
         self._hwnd = 0
+        self._pid = 0
         self._opened = False
         self._last_error: str | None = None
         self._rebuild_count = 0
@@ -95,6 +96,8 @@ class _GdiSourceBase:
                     f"{self.backend}: 未找到目标窗口 keyword={cfg.window_title_keyword!r}"
                 )
         self._hwnd = hwnd
+        # pid 只在这一刻查一次：之后每帧只做 IsWindow + OpenProcess，省掉一次系统调用。
+        self._pid = w32.window_pid(hwnd) if hwnd else 0
         self._opened = True
         self._last_error = None
 
@@ -102,6 +105,7 @@ class _GdiSourceBase:
         """幂等释放：本实现不常驻 GDI 句柄，只需复位状态。"""
         self._opened = False
         self._hwnd = 0
+        self._pid = 0
 
     @property
     def health(self) -> SourceHealth:
@@ -127,12 +131,22 @@ class _GdiSourceBase:
         try:
             if not self._opened:
                 return GrabResult.failed(f"{self.backend}: 未 open")
-            if self._hwnd and not w32.is_window(self._hwnd):
-                return GrabResult.lost(f"{self.backend}: 窗口句柄失效")
+            # 目标存活：窗口被销毁 / 进程已退出 → TARGET_GONE（软暂停，不进降级链）。
+            status = w32.check_target(self._hwnd, self._pid)
+            if status is w32.TargetStatus.WINDOW_GONE:
+                self._last_error = f"{self.backend}: 目标窗口已销毁（句柄失效）"
+                return GrabResult.target_gone(self._last_error)
+            if status is w32.TargetStatus.PROCESS_GONE:
+                self._last_error = f"{self.backend}: 目标进程已退出 pid={self._pid}"
+                return GrabResult.target_gone(self._last_error)
             if self._hwnd and w32.is_minimized(self._hwnd):
                 return GrabResult.failed(f"{self.backend}: 窗口已最小化")
             rect = w32.client_rect_on_screen(self._hwnd)
             if rect is None:
+                if self._hwnd and not w32.is_window(self._hwnd):
+                    # 两次调用之间窗口被销毁：仍按目标消失处理，不能算"尺寸为 0"。
+                    self._last_error = f"{self.backend}: 目标窗口已销毁（取客户区失败）"
+                    return GrabResult.target_gone(self._last_error)
                 return GrabResult.failed(f"{self.backend}: 客户区尺寸为 0")
             left, top, right, bottom = rect
             width, height = right - left, bottom - top

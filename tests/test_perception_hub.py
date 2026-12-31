@@ -13,6 +13,7 @@ import pytest
 
 from perception.calib.loader import Calib, load_calib
 from perception.hub import FIELD_KEYS, PerceptionHub
+from perception.slow.detector import build_mob_detection
 from perception.slow.worker import SlowStats
 from perception.snapshot import MobView, Reason
 from perception.synth import blank_scene, build_scene, make_frame
@@ -169,11 +170,22 @@ def test_snapshot_is_frozen_and_reasons_readonly(calib: Calib) -> None:
 
 
 def test_mobs_pass_through_with_age(calib: Calib) -> None:
-    view = MobView(mobs=(), source_seq=3, source_captured_at=1.0, produced_at=1.01, backend="stub")
+    detection = build_mob_detection(mob_id=1, cls="snail", conf=0.8, bbox=(612.0, 421.0, 658.0, 470.0))
+    view = MobView(
+        mobs=(),
+        detections=(detection,),
+        source_seq=3,
+        source_captured_at=1.0,
+        produced_at=1.01,
+        backend="stub",
+    )
     slow = _FakeSlow(view)
     hub = PerceptionHub(calib, frame_source=_Frames(build_scene(calib, captured_at=1.0)), slow=slow)
     snapshot = hub.tick(1.05)
     assert snapshot.mobs is not None and snapshot.mobs.mobs == ()
+    # 屏幕事实（bbox/anchor）必须原样透传给 world_model，不做二次加工
+    assert snapshot.mobs.detections[0].bbox == (612.0, 421.0, 658.0, 470.0)
+    assert snapshot.mobs.detections[0].anchor_px == (pytest.approx(635.0), pytest.approx(470.0))
     assert snapshot.mobs_age_ms(1.05) == pytest.approx(50.0, abs=1.0)
     assert snapshot.health.backend == "stub"
     assert snapshot.health.slow_ms_p95 == pytest.approx(6.0)

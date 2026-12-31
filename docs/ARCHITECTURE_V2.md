@@ -171,6 +171,12 @@ guard <= FW_KEY_HARD_MAX_MS                    # 不得越过固件单键硬上�
 上表两个不变式在帧域比较时必须先换算成帧再比较，禁止各处自己写 `round(x * 60)`。
 
 配套约束：
+- **唯一出口**：任何模块发出的 `ShellCommand` **必须**经 `hardware_shell.dispatch.emit_command()`，禁止直接调
+  `sender.send()`；该入口先跑 `validate_hold_guard()`，越界（`HoldGuardError`）时**不重试、不改值、不夹取**，
+  丢弃原指令并改发 `release_all=True` 降级指令（`RELEASE_ALL_PRIORITY`），同时记 `FailCode.SKILL_TIMEOUT` 归因；
+- **空指纹不得落盘**：`ReplayRecord.physics_signature` 必须是**非空**字符串（空串/纯空白构造即 `ValueError`）；
+  物理未接线时 `WorldSnapshot.physics_signature is None`，`runtime.persistence` 只写黑匣子、跳过 `replay_v2`
+  并记录 `skip_reason="unwired_physics"`——不许把"不知道物理参数"的样本混进记忆；
 - **豁免必须与蓄力绑定（构造期强制）**：`ShellCommand` 要求 `hold_exempt_keys ⊆ charge_keys ⊆ desired_holds`；
   未声明 charge 就豁免、charge 键没被按住、豁免键不在 charge 集合内，三种越权组合一律 `ValueError` 拒绝构造；
 - **`hold_exempt_keys` 非空 ⇒ `max_hold_guard_ms > 0`**：没有守卫窗口的“豁免”等于永久按住，构造期直接拒绝；
@@ -287,4 +293,6 @@ jump_across  →  jump_across|gap=<16px 桶>|dy=<64px 桶>
 | `FramePacket` 富字段（撕裂检测/像素格式/ROI） | **暂不并入 schema 1**，M1 定稿后再升 `SCHEMA_VERSION = 2` | 采集侧尚未实现，先冻结最小契约，避免空字段成为事实负担 |
 | 空集与未知的区分（T4 / T6 裁定） | **已裁定，不加字段**：`mobs=()` 且 `mobs_age_ms is None` ⇒ **未知**（本轮没看到/感知未产出）；`mobs=()` 且 `mobs_age_ms is not None` ⇒ **已知本帧无怪**（真的清图了） | 组合语义已经能无歧义表达三种状态（未知 / 空场景 / 有怪），再加 `mobs_known` 之类的布尔字段只会产生第二真相源与“两个字段互相矛盾”的新故障模式；决策层必须按 `mobs_age_ms` 判空，禁止只看 `mobs` 长度 |
 | `MobEntity` 的 `world_x/world_y` | **不进 schema 1** | 世界坐标只能由 `world_model` 唯一写入，感知层填坐标会破坏铁律三 |
+| bbox → anchor 换算归属（M1.5 裁定） | **归 `world_model`**：`perception` 只出屏幕系 `bbox + cls + conf + 时戳`；`MobEntity.x/y`（世界系）由 `world_model` 用自身定位结果换算，`anchor` 取**脚底中心**；`core` 不参与换算，`perception` 不计算世界坐标 | 世界坐标只能有一个写入口（铁律三）。感知若同时给世界坐标，就会与 `world_model` 的位姿形成第二真相源，离线回放立刻分叉 |
+| `ReplayRecord.physics_signature` 空值（M1.5 裁定） | **保持必填 `str`**，`__post_init__` 拒绝空串/纯空白（不改成 `str | None`，避免字段变更触发升版）；物理未接线时在 `runtime.persistence` 入口跳过 `replay_v2` 落盘并记 `skip_reason="unwired_physics"` | 空指纹样本既不能归桶也不能复现，落盘即污染长期库；在入口拒绝比在契约里“允许空值”便宜且不留后门 |
 | `MobEntity.x/y` 可空（T5 拍板） | **已采纳**：改为 `float \| None`，`None`＝该维度不可信 | 半个坐标算出的落点比“没有坐标”更危险；下游忘判空会在算术处立刻 `TypeError`，不允许静默降级 |

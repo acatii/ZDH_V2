@@ -2,20 +2,26 @@
 
 from perception.calib.loader import (
     DEFAULT_CALIB_PATH,
+    REPO_ROOT,
     SCHEMA_VERSION,
     Calib,
     CalibError,
+    ModalTemplateCfg,
     compute_hash,
     load_calib,
     parse_calib,
+    resolve_asset,
 )
 
 __all__ = [
     "DEFAULT_CALIB_PATH",
+    "REPO_ROOT",
     "SCHEMA_VERSION",
     "Calib",
     "CalibError",
+    "ModalTemplateCfg",
     "compute_hash",
     "load_calib",
     "parse_calib",
+    "resolve_asset",
 ]

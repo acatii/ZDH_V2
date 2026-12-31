@@ -132,16 +132,66 @@ class BuffSlot:
 
 
 @dataclass(frozen=True, slots=True)
+class MobDetection:
+    """单只怪的**屏幕事实**（客户区像素）：世界坐标换算由 world_model 做。
+
+    perception 只给"在哪块像素上、脚点在哪、有多可信"，不回答"在世界哪里"——
+    后者需要相机模型与平台归属，属于 world_model 的唯一职责。
+
+    - ``bbox``：``(x1, y1, x2, y2)``，``x1 < x2``、``y1 < y2``（构造期强校验）；
+    - ``anchor_px``：脚点 ``(cx, y2)``，横版游戏站地判定用它，**不要让下游自己从 bbox 推**；
+    - ``platform_id``：默认 ``-1`` 未定，由 world_model 填（与 ``MobEntity`` 保持一致）。
+    """
+
+    mob_id: int
+    cls: str
+    conf: float
+    bbox: tuple[float, float, float, float]
+    anchor_px: tuple[float, float]
+    track_id: int = -1
+    platform_id: int = -1
+
+    def __post_init__(self) -> None:
+        box = tuple(float(v) for v in self.bbox)
+        if len(box) != 4:
+            raise ValueError(f"bbox 必须是 (x1,y1,x2,y2)，实际 {self.bbox!r}")
+        if not (box[0] < box[2] and box[1] < box[3]):
+            raise ValueError(f"bbox 必须满足 x1<x2 且 y1<y2，实际 {box!r}")
+        object.__setattr__(self, "bbox", box)
+        anchor = tuple(float(v) for v in self.anchor_px)
+        if len(anchor) != 2:
+            raise ValueError(f"anchor_px 必须是 (x, y)，实际 {self.anchor_px!r}")
+        object.__setattr__(self, "anchor_px", anchor)
+        if not 0.0 <= float(self.conf) <= 1.0:
+            raise ValueError(f"conf 必须落在 [0,1]，实际 {self.conf!r}")
+
+
+@dataclass(frozen=True, slots=True)
 class MobView:
-    """慢线整体产出（不可变）：``()`` = 看了没有，未产出由快照的 ``mobs=None`` 表达。"""
+    """慢线整体产出（不可变）。
+
+    ``mobs`` = 看了没有（空元组）；"没看到"由快照的 ``mobs=None`` 表达。
+    ``detections`` 是同一批怪的**屏幕事实**（bbox/anchor_px），与 ``mobs`` 按 ``mob_id`` 一一对应；
+    两者分开是因为 ``core.contracts.MobEntity`` 目前没有 bbox 字段（契约 v1 未定），
+    而 world_model 换算世界坐标必须有屏幕框。
+    """
 
     mobs: tuple = ()
+    detections: tuple[MobDetection, ...] = ()
     source_seq: int = 0
     source_captured_at: float = 0.0
     produced_at: float = 0.0
     backend: str = "none"
     input_size: tuple[int, int] = (0, 0)
     infer_ms: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mobs", tuple(self.mobs))
+        object.__setattr__(self, "detections", tuple(self.detections))
+
+    def age_ms(self, now: float) -> float:
+        """本批检测所依据画面的年龄（毫秒）；年龄随 ``now`` 增长，不固化在值里。"""
+        return max(0.0, (now - self.source_captured_at) * 1000.0)
 
 
 @dataclass(frozen=True, slots=True)

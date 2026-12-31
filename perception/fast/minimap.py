@@ -114,6 +114,12 @@ class MinimapReader:
 
     def _resolve_inner(self, view: np.ndarray, box, now: float) -> tuple[int, int, int, int] | None:
         """缓存优先：超时或缓存缺失时才重定位白框。"""
+        if self._roi.border.mode == "manual":
+            # 固定 UI（WingsMS 私服）：标定 ROI 就是小地图**内容区**，不做白框搜索。
+            # 为什么必须这么配：该面板的白色边框属于"窗口外框"，把整面板当 ROI 搜索时
+            # 上方的标题栏（mini map / 缩放 / WORLD 按钮）会被并进内区，静态标题栏占 18% 高度，
+            # 相位相关会把它当"没动"，滚动的 cam 估计系统性偏小（实测约 20%）。
+            return (box.x0, box.y0, box.x1, box.y1)
         stale = self._inner is None or self._inner_at is None
         if not stale:
             assert self._inner_at is not None

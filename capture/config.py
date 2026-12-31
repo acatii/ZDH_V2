@@ -110,6 +110,14 @@ class CaptureConfig:
     window_focus_required: bool = True
     """窗口失焦是否算安全触发（默认 True；无窗口模式下自动忽略）。"""
 
+    target_poll_ms: float = 100.0
+    """目标（窗口/进程）存活轮询周期。
+
+    这是**兜底网**：真实后端在每次 grab 前都会自查目标，正常路径下的检测延迟约 1 帧
+    （16ms）；本参数只约束"后端没能上报"时的最坏检出延迟。100ms 与失焦轮询
+    （``SafetyConfig.focus_poll_ms``）对齐，且 EnumWindows 扫描不进入每帧路径。
+    """
+
     # ---- 安全联动 ----
     safety: "SafetyConfig" = field(default_factory=lambda: SafetyConfig())
 
@@ -147,6 +155,8 @@ class CaptureConfig:
             raise ValueError("grab_deadline_ms 必须为正")
         if self.buffer_pool_size < 1:
             raise ValueError("buffer_pool_size 至少为 1")
+        if self.target_poll_ms <= 0:
+            raise ValueError("target_poll_ms 必须为正")
 
     @property
     def frame_interval_ms(self) -> float:

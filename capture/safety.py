@@ -46,6 +46,7 @@ class Trigger(str, Enum):
     FRAME_TOO_OLD = "frame_too_old"
     FPS_LOW = "fps_low"
     RESOLUTION_CHANGED = "resolution_changed"
+    TARGET_GONE = "target_gone"
     SOURCE_LOST = "source_lost"
     EXTERNAL_STOP = "external_stop"
     USER_ESTOP = "user_estop"
@@ -62,6 +63,11 @@ TRIGGER_LEVEL: dict[Trigger, SafetyLevel] = {
     Trigger.FPS_LOW: SafetyLevel.L1,
     Trigger.RESOLUTION_CHANGED: SafetyLevel.L1,
     Trigger.EXTERNAL_STOP: SafetyLevel.L1,
+    # 目标窗口/进程消失（私服掉线、客户端崩溃、玩家关窗）：这是**预期内的高频事件**，
+    # 因此落 L1 软暂停（立刻全松键 + 允许目标回来后自动恢复），而不是 L2。
+    # 若落 L2，一次掉线就要人工点「启动」才恢复，且会把整条降级链打死（见 capture/frame.py
+    # 的 GrabStatus.TARGET_GONE 说明）。真正的"链路全死"仍由 SOURCE_LOST 保持 L2。
+    Trigger.TARGET_GONE: SafetyLevel.L1,
     Trigger.ESC_PRESSED: SafetyLevel.L2,
     Trigger.USER_ESTOP: SafetyLevel.L2,
     Trigger.SOURCE_LOST: SafetyLevel.L2,

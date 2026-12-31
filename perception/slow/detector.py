@@ -14,14 +14,15 @@ import numpy as np
 from core.contracts import MobEntity
 from perception.calib.loader import Calib
 from perception.slow.backend import InferBackend, create_backend
-from perception.snapshot import MobView, Reason
+from perception.snapshot import MobDetection, MobView, Reason
 
 
 def build_mob_entity(*, mob_id: int, cls: str, conf: float, detected_at: float) -> MobEntity:
     """构造感知侧的 ``MobEntity``：世界坐标与平台归属一律留空。
 
-    ``x/y=None`` 是刻意的：``contracts`` v1 的 ``MobEntity`` 没有屏幕 ``bbox``/``anchor``
-    （§8.2 未拍板），没有 bbox 就无法做 cam 换算；拿旧 cam 换算等于猜（评审红线）。
+    ``x/y=None`` 是刻意的：世界坐标唯一写入方是 world_model（需要相机模型 + 平台归属），
+    感知若自己换算就没人能定位误差来源。屏幕事实（``bbox`` / ``anchor_px``）走
+    ``MobDetection``，与 ``mob_id`` 一一对应地挂在 ``MobView.detections`` 上。
     ``platform_id=-1`` 表示未定，按 T7 由 world_model 填。
     """
     return MobEntity(
@@ -32,6 +33,21 @@ def build_mob_entity(*, mob_id: int, cls: str, conf: float, detected_at: float) 
         cls=str(cls),
         conf=float(conf),
         detected_at=float(detected_at),
+    )
+
+
+def build_mob_detection(
+    *, mob_id: int, cls: str, conf: float, bbox: tuple[float, float, float, float], track_id: int = -1
+) -> MobDetection:
+    """构造屏幕事实：``anchor_px`` 固定取脚点 ``(cx, y2)``，不让下游各推一套。"""
+    x1, y1, x2, y2 = (float(v) for v in bbox)
+    return MobDetection(
+        mob_id=int(mob_id),
+        cls=str(cls),
+        conf=float(conf),
+        bbox=(x1, y1, x2, y2),
+        anchor_px=((x1 + x2) / 2.0, y2),
+        track_id=int(track_id),
     )
 
 

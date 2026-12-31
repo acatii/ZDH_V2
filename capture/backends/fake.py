@@ -6,6 +6,8 @@
 - 注入**掉帧**（``NO_NEW_FRAME``：模拟 ``DXGI_ERROR_WAIT_TIMEOUT``，桌面无变化）；
 - 注入**分辨率 / DPI 突变**；
 - 注入**失败与链路丢失**（``FAILED`` / ``LOST``），验证重建与降级；
+- 注入**目标消失**（``WINDOW_GONE`` / ``PROCESS_GONE``），验证"窗口被销毁 / 进程退出"
+  走的 ``TARGET_GONE`` 软暂停路径（不进降级链、不重建、旧帧作废）；
 - 注入**异常抛出**，验证采集线程不会因为插件实现缺陷而崩掉。
 
 脚本按顺序消费：每一步默认持续 1 次 ``grab``；用尽后按 ``default_op``（默认持续新帧）循环。
@@ -43,6 +45,8 @@ class FakeOp(str, Enum):
     DPI_CHANGE = "dpi_change"
     FAIL = "fail"
     LOST = "lost"
+    WINDOW_GONE = "window_gone"
+    PROCESS_GONE = "process_gone"
     RAISE = "raise"
 
 
@@ -178,6 +182,14 @@ class FakeFrameSource:
         if op is FakeOp.LOST:
             self._last_error = current.error or "fake: 注入链路丢失"
             return GrabResult.lost(self._last_error, hresult=0x887A002A)
+        if op is FakeOp.WINDOW_GONE:
+            # 对应"窗口被销毁 / 句柄失效"：真实后端由 IsWindow 判定
+            self._last_error = current.error or "fake: 目标窗口已销毁（句柄失效）"
+            return GrabResult.target_gone(self._last_error)
+        if op is FakeOp.PROCESS_GONE:
+            # 对应"游戏进程直接消失"：真实后端由 OpenProcess/GetExitCodeProcess 判定
+            self._last_error = current.error or "fake: 目标进程已退出 pid=4242"
+            return GrabResult.target_gone(self._last_error)
         if op is FakeOp.DROP:
             return GrabResult.no_new_frame("fake: desktop unchanged")
         if op is FakeOp.FOCUS_LOST:

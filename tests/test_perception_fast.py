@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from core.failcodes import FailCode
-from perception.calib.loader import Calib, load_calib
+from perception.calib.loader import BorderCfg, Calib, load_calib
 from perception.fast.hpmp import BarReader
 from perception.fast.minimap import MinimapReader
 from perception.fast.nametag import NameTagReader
@@ -54,8 +54,16 @@ def _bar_frame(ratio: float, *, rtl: bool = False, mode: str = "normal") -> np.n
         paint_rect(image, roi.x + roi.inset, roi.y + roi.inset, 3, inner_h, HP_FILL)
         paint_rect(image, roi.x + roi.inset + 3, roi.y + roi.inset, inner_w - 3, inner_h, GRAY_FILL)
     elif mode == "broken":
-        for start, width in ((0, 60), (80, 60), (160, 40)):
-            paint_rect(image, roi.x + roi.inset + start, roi.y + roi.inset, width, inner_h, HP_FILL)
+        # 三段断裂：位置按 ROI 宽度比例给，改标定宽度不用同步改测试
+        for start, width in ((0.00, 0.28), (0.38, 0.28), (0.76, 0.19)):
+            paint_rect(
+                image,
+                roi.x + roi.inset + int(inner_w * start),
+                roi.y + roi.inset,
+                max(1, int(inner_w * width)),
+                inner_h,
+                HP_FILL,
+            )
     elif mode == "empty":
         pass
     else:  # pragma: no cover - 防御
@@ -138,9 +146,11 @@ def test_minimap_dots_and_second_frame_camera(calib: Calib) -> None:
     assert state is not None and len(state.dots) == 2
     assert state.source == "scrolling" and state.conf == 0.0
     assert cam is None and reason is Reason.LOW_CONF  # 首帧只建参考，不给位移
+    roi = calib.roi.minimap
     xs = sorted(round(dot.x) for dot in state.dots)
-    assert xs[0] == pytest.approx(12 + 1 + 20 + 2, abs=3)
-    assert xs[1] == pytest.approx(12 + 1 + 60 + 2, abs=3)
+    # 合成帧把黄点画在 (roi.x + 1 + dot_x, ...) 处，4×4 块质心再 +2
+    assert xs[0] == pytest.approx(roi.x + 1 + 20 + 2, abs=3)
+    assert xs[1] == pytest.approx(roi.x + 1 + 60 + 2, abs=3)
 
     second = build_scene(calib, captured_at=0.016, minimap_offset=(10, 4), dots=((60, 40), (20, 90)))
     state2, cam2, reason2 = _minimap_state(reader, second, 0.016)
@@ -151,11 +161,33 @@ def test_minimap_dots_and_second_frame_camera(calib: Calib) -> None:
     assert cam2.source == "minimap" and 0.0 < cam2.conf <= 1.0
 
 
+def _auto_border_calib(calib: Calib) -> Calib:
+    """把标定改成"白框自动搜索"模式（真机标定默认是 manual 固定 UI）。"""
+    minimap = dataclasses.replace(calib.roi.minimap, border=BorderCfg(mode="auto", tol=12))
+    return dataclasses.replace(calib, roi=dataclasses.replace(calib.roi, minimap=minimap))
+
+
 def test_minimap_missing_border_returns_none(calib: Calib) -> None:
-    reader = MinimapReader(calib)
+    """auto 模式：找不到白框且无缓存 → 整体判空（不猜内区）。"""
+    reader = MinimapReader(_auto_border_calib(calib))
     frame = make_frame(blank_scene(1280, 720), captured_at=0.0)
     state, cam, reason = _minimap_state(reader, frame, 0.0)
     assert state is None and cam is None and reason is Reason.LOW_CONF
+
+
+def test_minimap_manual_mode_trusts_calibrated_roi(calib: Calib) -> None:
+    """manual 模式（真机 WingsMS 标定）：ROI 即内区，不做白框搜索。
+
+    私服小地图面板位置固定，白框搜索会把标题栏并进内区、污染滚动估计；
+    代价是"面板被拖动/缩放"必须重新标定，因此这里把内区必须等于 ROI 钉死。
+    """
+    reader = MinimapReader(calib)
+    roi = calib.roi.minimap
+    frame = make_frame(blank_scene(1280, 720), captured_at=0.0)
+    state, cam, reason = _minimap_state(reader, frame, 0.0)
+    assert state is not None
+    assert state.inner_rect == (roi.x, roi.y, roi.x + roi.w, roi.y + roi.h)
+    assert state.dots == () and cam is None and reason is Reason.LOW_CONF
 
 
 def test_minimap_static_mode_reports_no_camera(calib: Calib) -> None:
@@ -188,8 +220,10 @@ def test_nametag_found_near_screen_center(calib: Calib) -> None:
     frame = build_scene(calib, captured_at=0.0, nametag=True)
     tag, reason = reader.read(to_bgra_view(frame))
     assert reason is None and tag is not None
-    assert tag.center[0] == pytest.approx(640, abs=4)
-    assert tag.center[1] == pytest.approx(385, abs=4)
+    roi = calib.roi.name_tag
+    # 合成帧把名字标签画在 ROI 正中（见 synth.build_scene）
+    assert tag.center[0] == pytest.approx(roi.x + roi.w // 2, abs=4)
+    assert tag.center[1] == pytest.approx(roi.y + roi.h // 2, abs=4)
     assert tag.conf is None  # 无字符模板，不编造置信度
 
 

@@ -1,8 +1,16 @@
-"""帧访问层：把 ``capture.Frame`` 的裸缓冲变成**零拷贝** ndarray 视图，并解析 ROI。
+"""帧访问层：把帧缓冲变成**零拷贝** ndarray 视图，并解析 ROI。
 
-为什么不 import capture：``capture/`` 目前只有 ``__init__.py``，``Frame`` 尚未落地。
-本模块用结构化 Protocol 消费帧（鸭子类型），属性名与 ``docs/PERCEPTION_DESIGN.md`` §2.1
-约定的 ``Frame`` 字段一一对应，capture 落地后无需改动感知侧代码。
+与 capture 的关系：``capture.frame.CapturedFrame`` 已落地，但它是"嵌套"形态
+（``packet`` 元信息 + ``content_seq/stale/generation`` + ``surface`` 像素句柄），
+而感知只想要一个**扁平只读帧视图**。因此本模块用结构化 Protocol（``FrameLike``）
+消费扁平字段，**不 import capture**：
+1. 解耦：感知不需要知道 DXGI/DPI 语义，也不必跟随 capture 的字段重构而改；
+2. 可回放/可测：离线回放与 ``perception.synth`` 的合成帧天然满足同一协议。
+字段对应关系（拍平适配由 capture/runtime 侧的适配器负责，**当前尚未提供**）：
+``surface.pixels`` → ``buf``、``surface.stride`` → ``stride``、
+``surface.pix_fmt`` → ``fmt``、``packet.captured_at`` → ``captured_at``、
+``packet.frame_seq`` → ``frame_seq``、``packet.is_black`` → ``black_suspect``、
+``packet.client_rect`` / ``packet.width`` / ``packet.height`` → 同名字段。
 
 两条硬约束：
 1. **stride 陷阱**：DXGI 的 stride 常大于 ``width*4``（按 256B 对齐）。构造视图必须显式给

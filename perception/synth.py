@@ -194,7 +194,9 @@ def build_scene(
     paint_bar(image, calib.roi.mp_bar, mp, MP_FILL)
     paint_minimap(image, calib, offset=minimap_offset, dots=dots, seed=seed)
     if nametag:
-        paint_nametag(image)
+        # 画在标定 ROI 正中：跟着标定走，改 ROI 不必同步改测试期望
+        tag_roi = calib.roi.name_tag
+        paint_nametag(image, center=(tag_roi.x + tag_roi.w // 2, tag_roi.y + tag_roi.h // 2))
     return make_frame(
         image,
         captured_at=captured_at,

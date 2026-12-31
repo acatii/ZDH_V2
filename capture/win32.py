@@ -11,8 +11,13 @@ from __future__ import annotations
 
 import ctypes
 import sys
-from ctypes import wintypes
 from dataclasses import dataclass
+from enum import Enum
+
+try:  # 非 Windows 平台 ctypes.wintypes 导入即失败，不能让整个 capture 包不可 import。
+    from ctypes import wintypes
+except Exception:  # noqa: BLE001 - 仅用于保持跨平台可导入性
+    wintypes = None  # type: ignore[assignment]
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -32,6 +37,14 @@ SM_CYVIRTUALSCREEN = 79
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+
+# ---- 进程存活探测用常量 ----
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SYNCHRONIZE = 0x00100000
+STILL_ACTIVE = 259
+WAIT_TIMEOUT = 0x00000102
+ERROR_INVALID_PARAMETER = 87
+ERROR_ACCESS_DENIED = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +127,18 @@ def _libs() -> tuple[ctypes.WinDLL, ctypes.WinDLL, ctypes.WinDLL]:
 
         k.GetTickCount.argtypes = []
         k.GetTickCount.restype = wintypes.DWORD
+
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+
+        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.GetExitCodeProcess.restype = wintypes.BOOL
+
+        k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.WaitForSingleObject.restype = wintypes.DWORD
+
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
 
         # GetDpiForWindow 只在 Win10 1607+ 存在，缺失时回退 96 DPI。
         if hasattr(u, "GetDpiForWindow"):
@@ -208,6 +233,86 @@ def is_window(hwnd: int) -> bool:
         return False
     u, _, _ = _libs()
     return bool(u.IsWindow(wintypes.HWND(hwnd)))
+
+
+# --------------------------------------------------------------------------------------
+# 目标存活探测（窗口句柄 / 进程）
+# --------------------------------------------------------------------------------------
+#
+# 私服掉线的真实形态是"游戏进程直接消失"，窗口随之被销毁。要在这种情况下一帧都不误判，
+# 必须同时看两个真值源，缺一不可：
+#   1. ``IsWindow(hwnd)``：窗口被销毁 / 句柄失效（进程退出时窗口一定先被销毁）；
+#   2. ``OpenProcess`` + ``GetExitCodeProcess``：进程已退出但窗口句柄仍被判"有效"的窗口
+#      （句柄被复用、跨进程持有、WM_DESTROY 尚未处理完的极短窗口期）。
+# 两个检查都是纯读，不改变任何系统状态，开销为微秒级，可以在每次 grab 前调用。
+
+
+class TargetStatus(str, Enum):
+    """目标（窗口 / 进程）存活状态。"""
+
+    OK = "ok"
+    """窗口有效且所属进程仍在运行。"""
+
+    WINDOW_GONE = "window_gone"
+    """窗口句柄失效：窗口被销毁（进程退出、客户端崩溃、主动关窗）。"""
+
+    PROCESS_GONE = "process_gone"
+    """窗口句柄看似有效，但所属进程已退出（防御性判定，覆盖句柄复用等边角）。"""
+
+    UNAVAILABLE = "unavailable"
+    """无法判定（非 Windows / 无窗口模式 / 传入空句柄），调用方必须**不要**当成消失。"""
+
+
+def window_pid(hwnd: int) -> int:
+    """窗口所属进程 id；取不到返回 0。"""
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    u, _, _ = _libs()
+    pid = wintypes.DWORD(0)
+    u.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    return int(pid.value)
+
+
+def process_alive(pid: int) -> bool:
+    """进程是否仍在运行（只读，零阻塞：``WaitForSingleObject`` 超时给 0）。
+
+    - 打不开句柄：``ERROR_ACCESS_DENIED`` 视为"存在但无权访问"（宁可判活，避免误暂停），
+      其余错误（含 ``ERROR_INVALID_PARAMETER``）视为已退出；
+    - 打得开：先看是否已 signaled（已退出），再用 ``GetExitCodeProcess`` 复核 ``STILL_ACTIVE``。
+    """
+    if not IS_WINDOWS or int(pid) <= 0:
+        return False
+    _, _, k = _libs()
+    handle = k.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid)
+    )
+    if not handle:
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    try:
+        if int(k.WaitForSingleObject(handle, 0)) == WAIT_TIMEOUT:
+            return True
+        code = wintypes.DWORD(0)
+        if k.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return int(code.value) == STILL_ACTIVE
+        return False
+    finally:
+        k.CloseHandle(handle)
+
+
+def check_target(hwnd: int, pid: int = 0) -> TargetStatus:
+    """判定目标窗口/进程是否还活着。
+
+    ``pid`` 传 0 时自动从窗口反查（``GetWindowThreadProcessId``）；后端应在 ``open`` 时
+    缓存一次 pid，之后每次 grab 直接传进来，省掉一次系统调用。
+    """
+    if not IS_WINDOWS or not hwnd:
+        return TargetStatus.UNAVAILABLE
+    if not is_window(hwnd):
+        return TargetStatus.WINDOW_GONE
+    actual_pid = int(pid) or window_pid(hwnd)
+    if actual_pid > 0 and not process_alive(actual_pid):
+        return TargetStatus.PROCESS_GONE
+    return TargetStatus.OK
 
 
 def is_minimized(hwnd: int) -> bool:
@@ -343,6 +448,7 @@ __all__ = [
     "BI_RGB",
     "DIB_RGB_COLORS",
     "WindowInfo",
+    "TargetStatus",
     "enable_per_monitor_dpi_awareness",
     "dpi_scale_for_window",
     "is_window",
@@ -351,6 +457,9 @@ __all__ = [
     "is_foreground",
     "window_title",
     "window_class",
+    "window_pid",
+    "process_alive",
+    "check_target",
     "client_rect_on_screen",
     "last_input_age_ms",
     "find_window",

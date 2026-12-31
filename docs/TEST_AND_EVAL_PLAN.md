@@ -11,7 +11,7 @@
 
 | 里程碑 | 状态 | 阻断项 |
 |--------|------|--------|
-| M0 地基与契约 | ✅ 通过（M0 + M0.1 复审） | 无（`python -m pytest -q` 当前 → 457 passed，含 `tests/` 381 + `ui/tests` 76） |
+| M0 地基与契约 | ✅ 通过（M0 + M0.1 复审） | 无（`python -m pytest -q` 当前 → 517 passed，含 `tests/` 441 + `ui/tests` 76） |
 | M1 感知闭环 | 🟡 部分通过 | L1 离线 6 项（M1-3/6/7/9/10/11）已达成；M1-1/2/4/5/8 需实机采集（见 §3.2） |
 | M2 路书与执行 | ⬜ 未开始 | `teleport_dist` 等 6 项未标定 ⇒ 传送边必须禁用 |
 | M3 安全与拟人化 | ⬜ 未开始 | 物理缩放规则（`speed_pct → climb_speed`）为工程假设，需本阶段实测裁决 |
@@ -39,20 +39,22 @@
 
 ### 1.3 基线结果（M0 → M1 第一批，实跑记录）
 
-当前基线（`ea01020` + 本批测试，B1 补齐与接线复核后）：
+当前基线（M1.5 验证轮，`ea01020` + 其后各角色新增用例）：
 
 ```
 $ python -m pytest -q
-457 passed in 9.81s
+517 passed in 23.72s
+$ python -m pytest -q <感知/采集 15 个文件>
+168 passed in 9.10s
 ```
 
-- 用例分布（`tests/` 共 381）：`test_m0_contracts` 48、`test_m0_smoke` 146、`test_m1_capture_core` 14、`test_m1_capture_frame` 12、`test_m1_capture_live_win32` 8、`test_m1_capture_safety` 12、`test_m1_capture_service` 7、`test_m1_perception` 40（37 + 3 条 M0-2 接线复核）、`test_m1_shell_invariants` 15（B1）、`test_perception_*` 79；另 `ui/tests` **76**。
-- 合计 **457 passed，零 skip、零 xfail**。
-- 历史沿革：M0 首验 173（`9edffc9`）→ M0.1 194（`6d270a6`/`4adaa20`）→ M1 第一批 326（`7c66428`）→ 测试第二批 363（仅 `tests/`）→ 454（补 `ui/tests` 76）→ **457**（B1 + 接线复核）。
-- ✅ **门禁缺口已修复**：`pyproject.toml` 已改为 `testpaths = ["tests", "ui/tests"]`（`ea01020` 提交），UI 租约/Overlay/遥测 76 项已纳入全量门禁。
+- 用例分布（`tests/` 441 + `ui/tests` 76 = **517**）：`test_m0_contracts` 48、`test_m0_smoke` 146、`test_m1_capture_*`（core 14 / frame 12 / live_win32 8 / safety 12 / service 7 / target_gone 14）、`test_m1_emit_command` 4、`test_m1_hold_guard_ceiling` 6、`test_m1_perception` 40、`test_m1_persistence` 12、`test_m1_shell_invariants` 15、`test_perception_*` 94、**本轮新增 `test_layer_boundaries` 7、`test_repo_hygiene` 2**。
+- 合计 **517 passed，零 skip、零 xfail**；感知/采集子集 168 passed（真实素材标定 `test_perception_realcalib` 11 项、进程消失检测 `test_m1_capture_target_gone` 14 项均无回归）。
+- 历史沿革：M0 首验 173（`9edffc9`）→ M0.1 194（`6d270a6`/`4adaa20`）→ M1 第一批 326（`7c66428`）→ 测试第二批 363 → 454（补 `ui/tests`）→ 457（B1 + 接线复核）→ **517**（M1.5）。
+- ✅ 门禁缺口已修复：`pyproject.toml` 为 `testpaths = ["tests", "ui/tests"]`，UI 76 项已纳入全量。
 - 耗时随机器与字节码缓存波动，**通过判据只看 passed 数与 0 skip/0 xfail，不看秒数**。
 - 运行环境：Windows / Python 3.11+ / pytest ≥ 7，`pyproject.toml` 已设 `pythonpath=["."]`。
-- 零 IO 声明：仅 `test_m0_smoke.py` 读取 `config/physics_profile.json` 做真相源校验；M1 用例全部内存对象、不建窗口、不开 GPU、不读真实时钟。
+- 零 IO 声明：仅 `test_m0_smoke.py` 读取 `config/physics_profile.json`；`test_perception_realcalib` 读真实标定素材；其余全部内存对象、不建窗口、不开 GPU、不读真实时钟。
 
 **时间敏感用例加固（UI 侧反馈的抖动）**：`test_latest_applies_precise_action_age_gate` 原写法用真实时钟 + `sleep(0.05)`，全量并行时采集线程可能在这 50ms 内插进一帧新帧（帧年龄≈0）导致偶发失败。现改为注入可控时钟 `_StepClock`（冻结 + 显式 `advance`），并**先停线程再推进时钟**，年龄完全由测试决定：`age == limit` 不算过期、`age > limit` 必过期。单跑 8 次 + 全量 3 次全绿，未改任何业务逻辑。
 
@@ -122,6 +124,44 @@ M0 冒烟/契约覆盖矩阵（194 用例；未标注文件的均在 `tests/test
 - `ReplayRecord` 脏标记**双向**校验：已由 `tests/test_m1_perception.py::test_m0_5_dirty_flag_and_reasons_must_agree` 覆盖（`dirty=True` 无原因、`dirty=False` 带原因 两个方向）。
 - `coerce_failcode` 六态：已由 `tests/test_m1_perception.py::test_m0_2_coerce_failcode_never_raises` 覆盖，且实测 13 组输入 ⊇ 审查要求的六态（枚举原样 / 精确串 / 空白与大小写 / 未知串 / `None` / 非字符串类型）。
 - M0-2 **接线复核**（本次新增 3 条，`tests/test_m1_perception.py`）：`failcodes_from_snapshot` 保序去重、未知诊断名不入 `UNKNOWN`、对端结构损坏或空快照不抛错。复核结论：`ea01020` 的接线点（`runtime/runner.py` 每帧调用）成立，M0-2 置为已关闭。
+
+### 1.7 M1.5 分层与仓库卫生校验（规则进测试，不靠人工 grep）
+
+**① 分层边界 AST 扫描（`tests/test_layer_boundaries.py`，7 用例）**
+
+把 `ui/tests/test_boundaries.py` 的做法推广到两个底座层，规则写死在测试里：
+
+| 规则 | 内容 | 用例 |
+|------|------|------|
+| 依赖方向 | `capture/` 不得 import `world_model` / `decision` / `skills` / `runtime` / `roadbook` / `memory` / `hardware_shell` / `interrupts` / `consolidator` / `humanize` / `firmware` / `tools` / `ui` / `tests` / `perception` | `test_capture_does_not_import_engine_layers` |
+| 依赖方向 | `perception/` 同上，另禁止 `capture` | `test_perception_does_not_import_engine_layers` |
+| 互相独立 | 两包不得互为依赖（采集只产帧、感知只读帧） | `test_capture_and_perception_are_mutually_independent` |
+| 白名单 | stdlib / 第三方 / 内部依赖逐项登记（`capture`: `mss`；`perception`: `numpy`、`cv2`；内部仅 `core.contracts` / `core.slots` / `core.failcodes`），**新增依赖不登记即红** | 同上两条（"未登记依赖"分支） |
+| 感知不写世界坐标 | 禁止 `world_x` / `world_y` 标识符、属性、字面量键，禁止构造 `WorldState` / `WorldSnapshot`（世界坐标是 `world_model` 的唯一职责） | `test_perception_never_writes_world_coordinates`、`test_capture_never_touches_world_coordinates` |
+| 反假绿 | 扫描文件数设下限（`capture ≥ 10`、`perception ≥ 15`）；并自检扫描器能识别构造出的违规样本 | `test_scan_scope_is_not_empty`、`test_scanner_detects_known_violations` |
+
+**② 指纹校验强化（`tests/test_m1_persistence.py`，12 用例）**
+
+- 空串 / 纯空格 / `\t\n` / 混合空白 / `None` / 整数 `123` 全部 `ValueError`（`match="physics_signature 必须是非空字符串"`），参数化后每条独立报错，便于定位；
+- 合法值 `"  <sig> "` 落库时 strip 归一化；
+- 归一化后的指纹必须能直接做 M5 分桶前缀（`make_bucket_key` 后以 `sig|` 开头且 `|` 计数正确）——防止带空格的样本自成孤桶；
+- runtime 分流核对：`WorldSnapshot.physics_signature is None` ⇒ 只写黑匣子、`replay_v2` 跳过且 `skip_reason="unwired_physics"` 计入统计（`test_unwired_physics_writes_blackbox_only`、`test_router_skips_replay_and_counts_reason`）；已接线则两路都写；缺 replay sink 时记 `replay_sink_absent` 而非静默丢。
+
+**③ `.gitignore` 校验（证据，2026-12-31 实测）**
+
+```
+$ git check-ignore -v data/x.bin models/y.pt a.pt b.onnx replay/r.log
+.gitignore:17:data/	data/x.bin
+.gitignore:18:models/	models/y.pt
+.gitignore:19:*.pt	a.pt
+.gitignore:20:*.onnx	b.onnx
+.gitignore:26:*.log	replay/r.log
+
+$ git ls-files | 逐个检查体积 > 1MB
+（无输出 = 追踪文件中没有 >1MB 的大文件）
+```
+
+结论：`data/`、`models/`、`*.pt`、`*.onnx` 四条必需规则全部命中，且无大文件被追踪；另额外命中 `*.log`。规则本身由 `tests/test_repo_hygiene.py`（2 用例）锁定：必需规则缺失即红、否定规则（`!`）不得把权重/数据重新放出。
 
 ---
 
@@ -406,5 +446,6 @@ A/B 必须**对同一批输入双跑**：同 replay 片段、同 `rng_seed`、�
 | 2026-12-31 | v1.3 | 基线改为 `7c66428` + **363 passed**（连跑 3 次一致）；新增 §1.5 M1 第二批覆盖矩阵（`tests/test_m1_perception.py` 37 用例：M1-3/6/7/9/10/11 + M0-2/M0-5 回归）；新增 §3.2 M1 验收状态与实机待补测清单（M1-1/2/4/5/8）；M0-2（`coerce_failcode`）、M0-5（`ReplayRecord` 脏标记双向校验）标为已关闭；`test_latest_applies_precise_action_age_gate` 改为注入可控时钟（消除全量偶发抖动）；上报门禁缺口：`testpaths=["tests"]` 导致 `ui/tests` 76 项不参与全量 | M1 第一批合入（`7c66428`）+ UI 侧抖动反馈 |
 | 2026-12-31 | v1.4 | 全量基线 **454 passed**（`tests/` 378 + `ui/tests` 76，`testpaths` 已补全，上一版上报的门禁缺口关闭）；新增 §1.6 B1 指令安全不变量覆盖矩阵（`tests/test_m1_shell_invariants.py` 15 用例 / 12 条场景，含 `release_all` 互斥四组反例、豁免必须正 guard、负 guard、零 guard 无豁免正例、短路优先）；M0-2 改为「函数已实现、调用点接线待 M1 复核」（全仓仅定义处与测试调用）；标注 `dirty` 双向校验与 `coerce_failcode` 六态复用既有用例 | 审查意见 B1 |
 | 2026-12-31 | v1.5 | 基线 **457 passed**（`tests/` 381 + `ui/tests` 76）；M0-2 复核完成并置 ✅ **已关闭**（函数 `7c66428` + 接线 `ea01020`，唯一调用点 `runtime/adapters.failcodes_from_snapshot` 由 `runner` 每帧调用；新增 3 条接线用例：保序去重、未知诊断名不冒充 `UNKNOWN`、对端损坏不抛错）；门禁缺口确认由 `ea01020` 修复 | 审查意见 B1 + M0-2 接线复核 |
+| 2026-12-31 | v1.6 | M1.5 验证轮：基线 **517 passed**（`tests/` 441 + `ui/tests` 76），感知/采集子集 168 passed 无回归；新增 §1.7（分层 AST 扫描推广到 `capture/`、`perception/` + 感知不写世界坐标 + 扫描器自检；指纹空白/非字符串拒绝与归一化可用于分桶；`.gitignore` 四条规则 `git check-ignore` 证据 + 无 >1MB 追踪文件）；新增 `tests/test_layer_boundaries.py`（7）、`tests/test_repo_hygiene.py`（2），强化 `tests/test_m1_persistence.py`（12） | M1.5 验证轮任务单 |
 
 维护规则：任何阈值调整必须写进本表并说明“为什么原阈值不成立 + 新阈值的实测依据”。

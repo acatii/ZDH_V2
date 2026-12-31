@@ -183,7 +183,7 @@ LatestSlot[MobView]
    - 否则返回 `None` + `reason=AMBIGUOUS_EMPTY`。这条规则是"绝不猜值"的直接体现。
 9. 输出：`Ratio(value=fill_ratio, conf=None, roi_clipped=False)`；血条被窗口边缘裁切时置 `roi_clipped=True` 并降级为 `None`（因为比例基准失效）。
 
-默认 HSV 区间（OpenCV `H∈[0,180]`，**默认值必须在 M1 用实际截图标定确认**）：
+默认 HSV 区间（OpenCV `H∈[0,180]`，**已用真机截图标定确认，见 §15.3**）：
 
 | 目标 | 区间（`h_min,h_max,s_min,s_max,v_min,v_max`） |
 | --- | --- |
@@ -201,6 +201,10 @@ LatestSlot[MobView]
 - 取投影峰值的连续区间作为四条边（上/下/左/右），得到内区 `inner_rect`。
 - 合法性：宽高比落在 `[0.8, 2.5]`、边长在标定容差 ±20% 内、四边闭合率 > 0.9；不合法 → 退化到缓存值；缓存也没有 → 小地图整体 `None`。
 - 与标定 ROI 偏差 > 8px 时发诊断事件（UI 分辨率/皮肤变化预警）。
+- **`border.mode="manual"` 分支**（私服真机标定采用）：面板位置固定，ROI 直接就是**内容区**，
+  不做上面的白框搜索。原因：该面板的白色边框属于"窗口外框"，整面板搜索会把顶部标题栏
+  （`mini map` / 缩放 / `WORLD` 按钮）并进内区，静态标题栏占 18% 高度，滚动估计被系统性拉小
+  （§15.2 有实测）。代价：面板被拖动/缩放后必须重新标定，`MinimapState.inner_rect` 会等于 ROI 本身。
 
 **L2 黄色标记提取（每帧）**
 
@@ -230,7 +234,7 @@ LatestSlot[MobView]
 
 目的：提供**玩家自身在屏幕上的锚点**，并作为"死亡/被控制"的辅助证据；不用于识别他人。
 
-- ROI：标定的 `name_tag` 区域，默认以屏幕中心为中心、`240×180`；`center_priority=true` 表示先搜中心 1/3 区域，未命中再外扩。
+- ROI：标定的 `name_tag` 区域，真机标定为 `240×220`（x 520~760、y 380~600）：名字标签跟着角色走，私服两帧实测在 y=442~544 之间浮动，只卡屏幕中线（y=360）会漏掉"角色在低平台"的场景。`center_priority=true` 表示先搜 ROI 中心 1/3 区域，未命中再外扩。
 - 检测：名字为"固定字体的浅色文字 + 深色描边"，用**笔画密度法**而非 OCR：
   1. ROI → 灰度 → `V ≥ 200 && S ≤ 60` 取亮字 mask；
   2. 水平方向做闭运算（`kernel=(3,1)`）把字符连成行；
@@ -264,7 +268,7 @@ LatestSlot[MobView]
 | --- | --- | --- | --- |
 | 黑屏/画面冻结 | 全帧降采样到 64×36 的均值亮度 `< 8` 持续 `≥ 1500ms` | 时基 | P0 |
 | 采集卡死 | `frame_age_ms = (now - frame.captured_at) * 1000` 超过 `max_frame_age_ms`（采集侧默认 200ms 报警、本模块 500ms 判死；与黑屏区分：黑屏是帧新但暗） | 时基 | P0 |
-| 死亡 | 灰屏（低饱和像素占比 `> 0.85`）+ 名字标签消失 + 死亡弹窗区亮块出现，三者 ≥ 2 成立 | 连续 2 次 | P0 |
+| 死亡 | **两条并联通路**（任一连续确认即报）：① 灰屏（低饱和像素占比 `> 0.85`）+ 名字标签消失；② 死亡弹窗模板 NCC ≥ `roi.anomaly.death_template.match_min`。**私服真机实测 ① 恒不成立**（死亡画面完全不灰、名字标签仍在），只能靠 ②，见 §15.5 | 连续 2 次 | P0 |
 | 掉线 | 掉线弹窗 ROI 的结构特征（居中大矩形 + 两枚按钮 + 深色遮罩），模板相似度 ≥ 0.75 | 连续 2 次 | P0 |
 | 测谎/验证弹窗 | 弹窗 ROI 出现"居中白底矩形 + 顶部条 + 输入/按钮行"，且与掉线模板可区分 | 连续 2 次 | P0 |
 | 卡地形/无位移 | `cam` 连续 90 帧变化 < 1px 且决策层在发移动指令 | 时基（需 core 反馈，见 §8.0 表决项 T6） | P1 |
@@ -461,34 +465,33 @@ fast_age_ms          = (now - snapshot.captured_at) * 1000                 # 快
 | 游戏窗口 | 窗口化 1280×720（默认）/ 1600×900 | 全屏独占采集受限，见 §12 风险 |
 | 目标 | 快线 60Hz、慢线 15Hz、CPU ≤ 35% 单核当量、游戏帧率损失 ≤ 5% | |
 
-### 6.2 分项预算表（待 M1/M3 实测回填）
+### 6.2 分项预算表（已按真机素材实测回填，见 §14.2）
 
 快线（每帧，1280×720 客户区）：
 
 | 阶段 | 预算 p99 | 说明 |
 | --- | --- | --- |
 | ROI 视图 + scratch 拷贝（2 条血条） | 0.20ms | ≤ 30KB 拷贝 |
-| 血蓝条 HSV + 列投影 | 0.35ms | ROI 214×16 |
-| 小地图（黄点 + 差分 + 配准） | 1.20ms | 内区 ≤ 168×128，配准降采样到 96×72 |
-| 名字标签 | 0.80ms | ROI 240×180，含形态学 |
-| 地形配准（仅启用时，30Hz） | 1.50ms | 搜索窗 256×144 梯度相位相关 |
-| 异常哨兵（2Hz 均摊） | 0.05ms | 64×36 resize + mean |
+| 血蓝条 HSV + 列投影 | 0.30ms | 真机 ROI 105×14（§15.2） |
+| 小地图（黄点 + 差分 + 配准） | 1.00ms | 内区 179×112，配准降采样到 96×72 |
+| 名字标签 | 1.30ms | ROI 240×220，含形态学（实测最贵的一项） |
+| 地形配准（仅启用时，30Hz） | 1.20ms | 搜索窗 256×144 梯度相位相关 |
+| 异常哨兵（`sentinel_period_frames` 节流） | 0.50ms | 64×36 抽样 + 死亡弹窗模板匹配 |
 | 快照组装 + 归一 | 0.10ms | 纯 Python 结构构造 |
-| **合计** | **≤ 4.2ms**（含地形配准时 ≤ 5.7ms） | 目标上限 6ms |
+| **合计** | **≤ 4.0ms**（含地形配准时 ≤ 4.6ms） | 目标上限 6ms |
 
 慢线（每次迭代，15Hz，槽位 66.7ms）：
 
-| 阶段 | ORT-CPU (int8, 4T) | OpenVINO iGPU (fp16) |
+| 阶段 | ORT-CPU（本机实测，fp32） | OpenVINO iGPU (fp16) |
 | --- | --- | --- |
-| 取帧 + letterbox resize | 2.5ms | 2.5ms |
-| 归一化 + 布局转换 | 1.0ms | 1.0ms |
-| YOLO 推理（640×384，nano 级） | 12~18ms | 5~9ms |
-| 解码头 + NMS + UI 掩膜剔除 | 1.5ms | 1.5ms |
-| Buff（10 槽，32×32 模板匹配） | 2.0~3.0ms | 2.0~3.0ms |
+| 取帧 + letterbox resize + 归一 | 0.6ms | 0.6ms |
+| YOLO 推理（640×384，yolo11n 级） | 19.2ms（p50） | **未实测**（本机无核显） |
+| 解码头 + NMS + UI 掩膜剔除 | 0.1ms | 0.1ms |
+| Buff（10 槽，32×32 模板匹配） | 2.0~3.0ms（未接入，仍为设计值） | 2.0~3.0ms |
 | 跟踪（≤64 目标，贪心 IoU） | 0.5ms | 0.5ms |
-| **合计** | **≈ 20~26ms** | **≈ 12~17ms** |
+| **合计** | **≈ 22~25ms** | 待核显机器实测 |
 
-结论：**CPU-only 也能满足 15Hz**（占用槽位 30~40%），iGPU 后端留出的余量可用于 20Hz 或更大输入尺寸。采集开销（DXGI 复制 + 裁剪约 1~3ms，1080p，见 CAPTURE §1.4）由 capture 模块承担，不计入本预算；`Frame.capture_ms` 可用于对齐两侧统计。
+结论：**CPU-only 也能满足 15Hz**（占用槽位 ≈ 30%；实测依据见 §15.6）。iGPU 后端留出的余量可用于 20Hz 或更大输入（如训练分辨率 768）。采集开销（DXGI 复制 + 裁剪约 1~3ms，1080p，见 CAPTURE §1.4）由 capture 模块承担，不计入本预算；`Frame.capture_ms` 可用于对齐两侧统计。
 
 ### 6.3 推理加速选型
 
@@ -517,9 +520,13 @@ fast_age_ms          = (now - snapshot.captured_at) * 1000                 # 快
 **模型建议**
 
 - 规模：YOLOv8n / YOLO11n 级（`~3M` 参数）；类别数尽量少（怪物 + 可选"玩家/自机"），`nc` 越小后处理越便宜。
-- 输入：`640×352`（32 对齐，匹配 16:9 客户区），或按"角色尺寸占比"标定后选 `512×288` 降级档。
-- 训练数据必须包含：UI 遮挡样本、技能特效覆盖、不同地图背景、不同亮度/透明度设置、近战贴身（大目标）与远距离（小目标）。
-- 导出后做一次 `onnx-simplifier` + 常量折叠，并把 `Div`/`Sub` 归一化内置进图，省 Python 侧一次全图运算。
+  现有权重就是 `yolo11n` + **单类 `mob`**（§15.6）。
+- 输入：`640×384`（32 对齐，匹配 16:9 客户区的 letterbox），或按"角色尺寸占比"标定后选 `512×288` 降级档；
+  训练分辨率 768 时要评估 640 档的小目标掉点（§15.6 第 4 条建议）。
+- 训练数据必须包含：UI 遮挡样本、技能特效覆盖、不同地图背景、不同亮度/透明度设置、近战贴身（大目标）与远距离（小目标）；
+  **必须包含 NPC/宠物负样本**——单类 `mob` 实测会把狐狸 NPC 当成怪（§15.6）。
+- 导出后做一次 `onnx-simplifier` + 常量折叠；**注意 ultralytics 导出的 ONNX 默认不含 `/255` 归一化**（实测，§15.6），
+  要么调用方自己归一化（当前标定 `normalize_in_graph=false`），要么显式把 `Div` 塞进图里，二选一，不能两头都不做。
 
 ### 6.4 线程/库配置细节（易踩坑）
 
@@ -645,7 +652,9 @@ fast_age_ms          = (now - snapshot.captured_at) * 1000                 # 快
 | --- | --- | --- |
 | `roi.*` | 对象 | 客户区像素；`inset` 为该 ROI 的内缩像素（去掉描边/圆角） |
 | `roi.*.fill_dir` | `"ltr"`/`"rtl"`/`"ttb"`/`"btb"` | 血条填充方向，MP 有的皮肤反向填充 |
+| `roi.minimap.border.mode` | `"auto"`/`"manual"` | `auto`＝在 ROI 内搜近白边框得内区（默认设计）；`manual`＝ROI 直接就是内区（固定 UI，私服真机标定用这个，理由见 §15.2） |
 | `roi.buff_bar.slot` | 对象 | `count × pitch ≤ w` 必须成立，否则加载失败 |
+| `roi.anomaly.death_template` | 对象（可选） | `{path, match_min, search_pad}`：真截图截取的死亡弹窗模板（相对仓库根）+ NCC 门限；**可选**，缺省时死亡判据退回"灰屏 + 名字标签消失"单通路 |
 | `ui_mask[]` | 数组 | 可重叠；生成 uint8 掩膜时取并集 |
 | `hsv.*.ranges` | 数组 | 每项为 `[h_min,h_max,s_min,s_max,v_min,v_max]`，OpenCV `H∈[0,180]`，**顺序固定，不做猜测** |
 | `thresholds.*` | 数值 | 全部有明确物理含义（ms / px / 比例 / 相似度），禁止"魔法数字"散落在代码里 |
@@ -677,8 +686,10 @@ assets/
   terrain/<map_id>/{plate_<res>.png, meta.json}
   icons/buffs/<icon_name>/*.png
   templates/{name_tag_chars/, anomaly_modals/}
-calib/<profile_id>.json
-models/mob_yolo11n_int8.onnx
+perception/calib/templates/<profile_id>_*.png     # 已落地：death_modal_winms_1280x720.png
+perception/calib/<profile_id>.json
+models/best.pt                                     # 现有权重（单类 "mob"）
+models/mob_yolo11n_<size>.onnx                     # 由 best.pt 导出后可放这里（当前未入库）
 ```
 
 ---
@@ -1112,6 +1123,8 @@ def tick(self, now: float) -> PerceptionSnapshot:
 | v0.1 | 2026-12-31 | M0 初版：快慢线拆解台、失效语义与新鲜度、算力预算与加速选型、标定格式、契约补充建议、参考清单、里程碑指标 |
 | v0.2 | 2026-12-31 | 按仓库实际代码对齐：时间戳改为单调 float 秒（`Frame.ts_qpc` 同源）、帧格式 BGRA8 + stride、复用 `core/slots.LatestSlot`、区分 `stale` 复用帧与卡死、第 8 章重写为基于 `contracts.py` v1 的差异核对（T1~T8 表决项）、并用 `core.failcodes.FailCode` 作为对外报障词汇表 |
 | v0.3 | 2026-12-31 | M1 骨架落地：新增 §14「实现落地与设计偏差记录」（代码目录、实测预算、6 处偏差、素材缺口） |
+| v0.4 | 2026-12-31 | M1.5 小收口：`MobView` 增加 `detections`（屏幕 `bbox`/`anchor_px`）与显式 `source_seq`（§14.5）；修正 `frame.py` 中已过期的 capture 落地描述（补充拍平适配缺口） |
+| v0.5 | 2026-12-31 | 真机素材标定：新增 §15（WingsMS 私服 1280×720 的 ROI/HSV 实测、死亡弹窗模板与哨兵对照、YOLO 权重 CPU/ONNX 实测与选型、未覆盖清单）；标定 JSON 全量替换为实测值并在 §14.2/§14.3/§14.4 回填 |
 
 ---
 
@@ -1123,33 +1136,40 @@ def tick(self, now: float) -> PerceptionSnapshot:
 perception/
   __init__.py        导出 PerceptionHub / load_calib / 快照结构
   frame.py           FrameLike 协议 + to_bgra_view（stride 处理）+ ROI 裁剪 + BgrScratch
-  snapshot.py        PerceptionSnapshot / Ratio / MinimapState / CameraState / MobView / Reason …
+  snapshot.py        PerceptionSnapshot / Ratio / MinimapState / CameraState / MobView / MobDetection / Reason …
   synth.py           ★纯内存合成帧（CI 无真机驱动入口，非实机结果）
   hub.py             tick(now) 编排、预算丢弃、复用帧、代数失效、降级与健康度
   diagnostics.py     分阶段耗时直方图 + 降级状态机
-  calib/loader.py    标定严格校验（未知/缺失字段报错、跨字段自洽、hash 校验）
+  calib/loader.py    标定严格校验（未知/缺失字段报错、跨字段自洽、hash 校验、资产路径解析）
   calib/calib_win10_1280x720_100pct_default.json
+  calib/templates/death_modal_winms_1280x720.png   ★真截图截取的死亡弹窗模板（§15.5）
   fast/{hpmp,minimap,nametag,terrain,sentinel,phase}.py
   slow/{backend,detector,buffs,ui_mask,worker}.py
-tests/test_perception_{calib,frame,fast,terrain,slow,hub,budget}.py
+tests/test_perception_{calib,frame,fast,terrain,slow,hub,budget,realcalib}.py
 ```
 
-`capture.Frame` 尚未落地，因此 perception 用**结构化 Protocol**（`frame.FrameLike`）消费帧；
-属性名与 §2.1 的 `Frame` 字段一一对应，capture 落地后无需改感知侧。
+`capture` 已落地为 `capture.frame.CapturedFrame`（`packet` 元信息 + `content_seq/stale/generation`
++ `surface` 像素句柄），但 perception **仍不 import capture**：它用扁平结构化 Protocol
+（`frame.FrameLike`）消费帧，理由见 `perception/frame.py` 顶部。把 `CapturedFrame` 拍平成
+`FrameLike` 的适配器属于 capture/runtime 侧（**当前尚未提供**，联调前必须补上），
+字段对应表同样写在 `frame.py` 顶部注释里。
 
-### 14.2 实测预算（1280×720，合成帧，本机 CI 环境；**不是目标集显笔记本**）
+### 14.2 实测预算（1280×720，**真机截图像素**，本机 CI 环境；**不是目标集显笔记本**）
 
-| 阶段 | 实测 p95 | 配置预算（`thresholds`） |
+数据来源：`data/samples/live/正常.png` 与 `data/samples/dead/死亡.png` 的客户区像素
+（各 120 次采样，`perf_counter_ns`）。合成帧时代的旧数字已被下表取代。
+
+| 阶段 | 实测 p50 / p95 | 配置预算（`thresholds`） |
 | --- | --- | --- |
-| 血条 / 蓝条 | 0.37 / 0.12 ms | `budget_hpms_ms=0.5`（各） |
-| 小地图（白框缓存 + 黄点 + 滚动） | 1.28 ms | `budget_minimap_ms=1.4` |
-| 名字标签 | 0.71 ms | `budget_nametag_ms=0.8` |
-| 地形配准（30Hz） | 0.01 ms（无底图快速判空） | `budget_terrain_ms=1.2` |
-| 异常哨兵（2Hz，每次 poll） | 0.20 ms | `budget_sentinel_ms=0.5` |
-| 整帧 `tick()` | p95 2.6~3.0 ms | 目标 p95 ≤ 4.0 ms |
+| 血条 | 0.08~0.10 / 0.14 ms | `budget_hpms_ms=0.3`（各） |
+| 蓝条 | 0.08 / 0.10 ms | 同上 |
+| 小地图（manual ROI + 黄点 + 相位相关） | 0.96~0.99 / 1.28 ms | `budget_minimap_ms=1.0` |
+| 名字标签 | 0.62~0.66 / 0.97~1.13 ms | `budget_nametag_ms=1.3` |
+| 异常哨兵（含死亡弹窗模板匹配） | 0.77 / 0.95 ms | `budget_sentinel_ms=0.5`（按 `sentinel_period_frames=30` 节流） |
+| 整帧 `hub.tick()`（含真实节流） | **2.27 / 2.86 ms**（90 帧，live/dead 交替） | 目标 p95 ≤ 4.0 ms |
 
-阶段预算之和（地形按 30Hz、哨兵按 2Hz 均摊）≈ 3.8 ms ≤ 4.0 ms，由
-`tests/test_perception_budget.py` 做**配置级门禁**；绝对性能仍需在目标机型实测回填。
+`tests/test_perception_budget.py` 与 `tests/test_perception_realcalib.py` 做**配置级门禁**；
+绝对性能仍须在目标机型实测回填（§15.7 第 7 条）。
 
 ### 14.3 与 v0.2 设计的偏差（每条都写了原因，评审可直接否）
 
@@ -1159,16 +1179,165 @@ tests/test_perception_{calib,frame,fast,terrain,slow,hub,budget}.py
 | 2 | 小地图滚动改为**相邻两帧**相位相关，不用 EMA 背景 `B` | alpha=0.05 的 EMA 参考图严重滞后，把"累积位移"当"本帧位移"，滚越快误差越大（实测 3 帧内误差翻 3 倍） | 静态图标/动态标记的区分（原 §3.3 的 dynamic_mask）**未实现**，等真实素材 |
 | 3 | 地形配准**必须**有 `cam_hint` 先验，无先验直接判 `LOW_CONF`，不做全局搜索 | 1600×1000 底图 × 1280×720 画面做全局模板匹配远超 1.2ms 预算（集显上 > 100ms） | 首帧定位只能来自小地图；`valid_rects` 已解析但暂未参与剔除 |
 | 4 | 哨兵整帧统计用**等步长抽样**（`view[::20, ::20]`）替代 `cv2.resize(INTER_AREA)` | 带 stride 的三通道视图走 OpenCV resize 慢路径实测 5.2ms，抽样只要 0.05ms，且黑屏/灰屏都是大面积统计量 | 单帧少数像素异常不影响结论；已写进代码注释与本节 |
-| 5 | 死亡判据改为「灰屏 **且** 名字标签消失」，不再用"死亡弹窗亮块"投票 | 死亡/测谎/掉线弹窗的亮块特征同构、ROI 互相重叠，在模板缺失时当独立票只会误报（合成用例已复现） | 弹窗类一律报 `MODAL_SUSPECTED` → 暂译 `FailCode.UNKNOWN`，模板到位后拆成 `LIE_DETECT` / `SERIAL_DISCONNECT` |
-| 6 | 慢线 `MobEntity.x/y` 恒为 `None`，`perception` 不填世界坐标；`MobView.mobs` 里也没有 `bbox` | `MobEntity` 契约 v1 无 `bbox`/`anchor`（§8.2 未拍板，T4 仍悬），无 bbox 就无法在 tick 组装阶段做 cam 换算 | 慢线本轮只交付"有没有/是什么/多可信"；`world_model` 拿到 `x/y=None` 必须显式处理 |
+| 5 | 死亡判据改为**两条并联通路**：灰屏+名字消失 **或** 死亡弹窗模板匹配（模板来自真截图，`roi.anomaly.death_template`） | 真机素材证明灰屏通路在私服上**必然漏报**：死亡帧低饱和像素占比只有 0.204（门槛 0.85），名字标签仍在（y=515 处照常读到） | 弹窗类仍一律报 `MODAL_SUSPECTED` → 暂译 `FailCode.UNKNOWN`，模板到位后拆成 `LIE_DETECT` / `SERIAL_DISCONNECT` |
+| 6 | 慢线 `MobEntity.x/y` 恒为 `None`，`perception` 不填世界坐标（屏幕事实改由 `MobView.detections` 承载，见 §14.5） | 世界坐标唯一写入方是 world_model（需要相机模型 + 平台归属），感知自己换算会让误差来源无法定位；`MobEntity` 契约 v1 也没有 `bbox` 字段 | 慢线交付"有没有/是什么/多可信"+"屏幕 bbox/anchor"；`world_model` 拿到 `x/y=None` 必须显式处理 |
+| 7 | 小地图 L1 支持 `border.mode="manual"`（ROI 即内区，不搜白框） | 私服面板位置固定，整面板搜白框会把 28px 静态标题栏并进内区 → 滚动量被系统性低估（§15.2） | 面板被拖动/缩放后必须重新标定；`inner_rect` 恒等于 ROI |
 
-### 14.4 素材缺口（**没有这些就无法出实机结论**）
+### 14.5 `MobView` 屏幕事实字段（M1.5 补齐）
 
-1. 游戏窗口化截图 ≥ 6 张（满血/半血/空血 × 小地图开/关，PNG 无损、客户区 1:1）——用于回填 `hsv.hp`/`hsv.mp` 与 ROI 真实坐标（当前 ROI 是设计示例值，已按"不与小地图重叠"重排）。
-2. 小地图标记颜色映射（自身/怪物/传送门）——目前 `MinimapDot.kind` 恒为 `"unknown"`，`MinimapState.conf` 在静态模式下恒 0。
-3. 死亡 / 掉线 / 测谎弹窗各 1 张——用于拆开 `MODAL_SUSPECTED` 的三种语义。
-4. Buff 图标截取集（每图标 ≥ 20 张，含 CD 灰态/高亮态）+ 空槽模板——`BuffTracker` 状态机已可测，但图像匹配未接。
-5. YOLO 标注数据集（≥ 2000 帧、≥ 3 地图、含 UI 遮挡与技能特效）+ 现有权重——`MobDetector` 目前只有占位实现。
-6. 目标地图解包地形产物（`plate_<res>.png` + `meta.json`）——`TerrainReader` 已能消费，缺数据。
-7. 目标机型（集显笔记本）实测数据：快线 p95、慢线 15Hz 占用、游戏帧率损失——用于回填上述预算表。
+`core/contracts.py` 的 `MobEntity` **不改**（契约 v1 冻结），屏幕事实放在 perception 内部结构上：
+
+```python
+@dataclass(frozen=True, slots=True)
+class MobDetection:                    # 单只怪的屏幕事实（客户区像素）
+    mob_id: int
+    cls: str
+    conf: float                        # 0~1，构造期强校验
+    bbox: tuple[float, float, float, float]      # (x1, y1, x2, y2)，必须 x1<x2 且 y1<y2
+    anchor_px: tuple[float, float]               # 脚点 (cx, y2)，不让下游各推一套
+    track_id: int = -1                 # 慢线内短期跟踪 id；-1 = 无
+    platform_id: int = -1              # 未定，由 world_model 填（与 MobEntity 一致）
+
+@dataclass(frozen=True, slots=True)
+class MobView:
+    mobs: tuple = ()                   # core.MobEntity（x/y 恒 None，platform_id=-1）
+    detections: tuple[MobDetection, ...] = ()   # 与 mobs 按 mob_id 一一对应
+    source_seq: int = 0                # 源帧 content_seq：world_model 用它判断 cam 与检测是否同帧
+    source_captured_at: float = 0.0    # 源帧采集时刻（年龄基准）
+    produced_at: float = 0.0
+    backend: str = "none"
+    input_size: tuple[int, int] = (0, 0)
+    infer_ms: float = 0.0
+```
+
+语义不变（红线）：
+- `mobs=()` / `detections=()` = **看了，没有怪**；"没看到"仍由 `PerceptionSnapshot.mobs is None` 表达；
+- 世界坐标仍不在 perception 出现：`MobDetection` 只有屏幕像素；
+- 换算约定：世界坐标 = 快照 `cam` + `anchor_px`（`world_model` 负责，且必须用 `source_seq`
+  校验"cam 与这批检测是不是同一帧/时间差 ≤ 100ms"，否则留 `None`）；
+- 工厂 `slow.detector.build_mob_detection()` 固定 `anchor_px=(cx, y2)`，避免各处自算脚点。
+
+
+### 14.4 素材缺口（**更新于 v0.5：真机素材已到位一部分**）
+
+已收到（本轮据此完成标定，详见 §15）：`data/samples/live/正常.png`（村庄 NPC 场景、血蓝满）、
+`data/samples/dead/死亡.png`（未裁剪死亡整图、HP 0/2965、死亡弹窗在场）、`models/best.pt`（单类 `mob`）。
+**每类只有 1 帧**，因此只能做"单帧标定 + 存在性验证"，给不出误报率/漏报率统计。
+
+仍缺（按影响排序）：
+
+1. **多状态血蓝条样本**（半血/残血/空蓝各若干帧）+ **小地图开/关**：本轮只有满与空两端，比例映射只验证了 1.000 / 0.0762 / 0 三个点。
+2. **掉线 / 测谎弹窗各 1 张**：`lie_modal` / `disconnect_modal` 仍是设计占位值，`MODAL_SUSPECTED` 只能译 `UNKNOWN`。
+   （掉线在本私服表现为进程直接消失、由 capture 侧检测，本轮**未**为它编造模板。）
+3. **Buff 栏截图**（满/部分/空/临近到期闪烁）：两张图里都没有 buff 图标，`buff_bar` ROI 仍是设计占位值，图像匹配未接。
+4. **YOLO 标注集**（≥2000 帧、≥3 地图、含 UI 遮挡与技能特效，且 train/val 按录屏切分）：没有标注就无法复测 mAP，也无法做 int8 PTQ 校准。
+5. 小地图标记类型映射（自身/怪物/传送门）：私服标记有黄(H≈30) 与绿(H≈60) 两族，当前只取黄色，`kind` 恒 `"unknown"`。
+6. 小地图 `px_per_unit`（小地图像素 → 世界单位）与"自身点"锚定：`cam` 目前只是**小地图内容像素**位移。
+7. 目标地图解包地形产物（`plate_<res>.png` + `meta.json`）：`TerrainReader` 已能消费，缺数据。
+8. 目标机型（集显笔记本）实测：快线 p95、慢线 15Hz 占用、游戏帧率损失、iGPU EP（OpenVINO/DML）加速比。
+
+---
+
+## 15. 真实素材标定与模型实测（v0.5）
+
+### 15.1 标定对象与坐标换算
+
+- 素材为**整窗截图** 1282×747：客户区 1280×720，原点在整窗 `(1, 26)`（上 26px 标题栏、左右各 1px 边框）。
+  下文所有坐标均为**客户区像素**；标定 JSON 里的 ROI 也全部换算过。
+- 窗口标题实测为 `WingsMS-V1.34 (1.34.00) [33ms]`，原标定 `window_title_regex="^MapleStory"` 抓不到窗口，
+  已改为 `^(MapleStory|WingsMS)`（**capture 侧请复核**：该字段是 perception 对被采窗口的期望，不是 capture 的配置源）。
+
+### 15.2 ROI 标定结果（全部来自真图像素测量）
+
+| 项 | 旧值（设计示例） | **实际标定值** | 测量依据 |
+| --- | --- | --- | --- |
+| `hp_bar` | (24, 168, 214×16) | **(220, 702, 105×14)**, inset 0, ltr | 红色填充连通域 1 帧满血 = 105×14，列投影全列 ≥0.86 |
+| `mp_bar` | (24, 188, 214×16) | **(328, 702, 105×14)**, inset 0, ltr | 蓝色连通域同尺寸；死亡帧 25/292 得 8 列填充 |
+| `minimap` | (12, 12, 168×128) auto | **(14, 37, 179×112)**, `border.mode="manual"`, tol 4 | 面板白框 x 9~197 / y 9~161，内容区 x 14~192 / y 37~148 |
+| `name_tag` | (520, 300, 240×180) | **(520, 380, 240×220)** | 两帧实测标签块 (648,459)-(686,471)、(611,515)-(646,527) |
+| `anomaly.death_modal` | (400, 220, 480×280) | **(500, 100, 280×140)** | 弹窗白边 x 500~779 / y 100~239（水平居中于 640） |
+| `ui_mask` | 全宽 top/bottom 假设值 | 小地图 (9,9,189×153)、任务面板 (1000,54,280×42)、buff 占位 (900,8,372×40)、底部 HUD (0,685,1280×35) | 面板边框投影 + HUD 暗灰行占比从 y=685 起 >0.5 |
+| `buff_bar` | (900, 8, 372×40) | **未标定，保持占位** | 两张图都没有 buff 图标，不猜 |
+
+### 15.3 HSV 标定（真机像素统计）
+
+| 项 | 结论 | 依据 |
+| --- | --- | --- |
+| HP 红 | **沿用默认双区间** `(0,8)/(172,180)`、S≥120、V≥90 | 满血填充 H=0、S 的 5% 分位 136、V 的 5% 分位 102 |
+| MP 蓝 | **沿用默认** `(100,130)`、S≥110、V≥90 | 填充 H∈[100,107]、S 的 5% 分位 136、V 最小 95 |
+| 小地图黄点 | **S 下限 140 → 100** | 真实黄点 `(136,255,255)` 的 S=119，用旧阈值会被漏掉；放宽后同帧标记块 9 → 12 |
+| 名字标签 | 沿用 `S≤60 && V≥200`，行高 8~20 | 实测文字行高 12、宽高比 2.9~3.2 |
+
+### 15.4 真实帧读数（2 帧，判定通路端到端跑通）
+
+| 帧 | HP | MP | 名字标签 | 小地图 | 哨兵 |
+| --- | --- | --- | --- | --- | --- |
+| `live/正常.png` | 1.000 | 1.000 | 命中 (648,459)-(686,471) | 内区 (14,37,193,149)、黄点 12 | **bits=0**（无死亡误报、无弹窗误报） |
+| `dead/死亡.png` | `AMBIGUOUS_EMPTY`（0 血，未给死亡证据时**不猜 0.0**） | 0.0762（真值 25/292=0.0856，误差 −0.94pp ≈ 1px 量化） | 命中 (611,515)-(646,527) | 内区同上、黄点 7 | **DEATH_SUSPECT**，conf 0.99995 → `FailCode.HP_EMPTY_ALERT` |
+
+小地图滚动（在真实像素上把内容区人工横移）：dx=+6 → cam −5.7；dx=−6 → cam +5.9；dx=+12 → cam −12.4，
+PSR 充足（`conf=1.0`），方向与"内容右移 ⇒ 相机左移"一致，误差 ≤3.5%。
+**但 `px_per_unit` 未标定**，这些数只是小地图内容像素，不是世界坐标。
+
+### 15.5 死亡判据：为什么必须换模板
+
+| 判据 | live | dead | 结论 |
+| --- | --- | --- | --- |
+| 灰屏：低饱和像素占比 > 0.85 | 0.110 | **0.204** | 两条都远低于门槛，**私服死亡画面根本不灰** |
+| 名字标签消失 | 存在 | **仍存在**（y=515 读到） | 死亡时标签照常显示 |
+| 组合判据（灰屏 ∧ 无标签） | 不成立 | **不成立** | → 原设计判据在私服 100% 漏报（真阳性 0/1） |
+| 死亡弹窗模板 NCC（280×140，1/4 降采样，±8px 搜索） | **0.066** | **1.000** | 门限 0.75：真阳性 1/1，假阳性 0/1 |
+
+模板文件：`perception/calib/templates/death_modal_winms_1280x720.png`（从 dead 帧 1:1 截取，29KB）。
+实现：`Sentinel._template_score()`（模板缺失/损坏/画面平坦时返回 0，绝不假装匹配）。
+**已知风险**：该私服各弹窗共用同一套外框，若掉线/测谎弹窗出现在同一位置，模板通路可能把它们也判成死亡
+（方向安全：`core` 会停下来报警，而不是带着尸体继续跑），但要拆开语义仍需各自的模板（§14.4 第 2 条）。
+
+### 15.6 YOLO 权重实测（`models/best.pt`）
+
+**权重事实**（从 checkpoint 直接读出，不是猜）：ultralytics 8.4.244 checkpoint，`yolo11n.yaml`，
+`task=detect`，`nc=1`，`names={0:'mob'}`，训练 `imgsz=768 / epochs=60 / batch=16 / device=cpu / AdamW / patience=15`。
+
+> ⚠️ 标定里的 `model.classes` 原为 `["snail","mushroom","slime"]`（设计假设），**实际只有 1 个类 `mob`**，已改。
+> 权重自带的**训练期验证指标**（不是本团队复测）：P 0.836 / R 0.833 / mAP50 0.874 / mAP50-95 0.612。
+> 本仓库没有标注集，**无法独立复测**这些数字。
+
+**耗时**（本机：Intel 6 逻辑核 Kaby/Coffee Lake，torch 2.16.0+cpu，onnxruntime 1.32.0；**不是集显笔记本**）：
+
+| 路径 | 输入 | p50 | p95 | 说明 |
+| --- | --- | --- | --- | --- |
+| torch `.pt`（含 letterbox + NMS） | 640×384 | 32.2ms | 34.9ms | 6 线程 |
+| torch `.pt` | 640×640 | 32.2ms | 35.0ms | 加 padding 不明显更贵 |
+| torch `.pt` | 768×768（训练分辨率） | 40.3ms | 46.8ms | 比 640 档慢 ~25% |
+| torch `.pt` | 640×384，**1 线程** | 71.2ms | 73.7ms | 少 5 线程慢 2.2×，**线程数必须显式设置** |
+| ONNX + ORT-CPU | 640×384 | 19.2ms（run） | 36.8ms（run，抖动大） | 前处理 0.6ms + 后处理 0.05ms → 端到端 ≈20ms |
+| OpenVINO / DirectML EP | — | **未实测** | — | 本机无 Intel 核显；不编造 |
+
+其它实测事实：
+- ONNX 导出**成功**（opset 12 + simplify，4.4s，10.5MB，固定输入 `[1,3,384,640]`）；
+- **归一化不在图里**：给 ONNX 喂 0~255 原值会吐出 1100+ 个置信度 1.0 的框，喂 `/255` 后与 `.pt` 的 10 个框置信度逐位一致
+  → 标定 `model.normalize_in_graph=false`，调用方必须自己 `/255`；
+- 真图检出（`conf≥0.35`）：死亡帧 10 框（0.41~0.92），坐标核对后落在蓝帽小怪与石像怪上，其中 2~3 框落在狐狸 NPC/宠物上；
+  村庄帧 0 框（该场景只有 NPC）。**单类 `mob` 对 NPC 有混淆**，且无标注集无法量化精度。
+
+**集显笔记本选型建议**
+
+1. 主路径：**ONNX（opset 12、固定输入 640×384、fp32）+ ORT-CPU**，`intra_op_num_threads=3`、`inter_op=1`，
+   输入张量预分配复用；15Hz 下占用槽位 ≈ 20ms/66.7ms ≈ 30%。
+2. Intel 核显机器上加 **OpenVINO EP**（`device_type=GPU`，fp16），预期再快 2~3×，但**本轮未实测**，上线前必须在目标机回填数字。
+3. 弱机降级顺序：输入 640×384 → 512×288 → 慢线降到 10Hz；**不要**为了省 CPU 把输入降到 320×192，怪物目标太小会直接掉召回。
+4. 训练分辨率是 768，推理用 640 会有小目标掉点风险；若精度不够，优先在 640 档重训/微调，而不是硬上 768（CPU 上 15Hz 会破）。
+5. int8 PTQ **未做**：没有本项目校准集，宁可不量化也不要用公开数据集校准（§6.3 第 3 条）。
+
+### 15.7 本轮未覆盖（诚实清单）
+
+1. 只有 1 帧 live + 1 帧 dead → 所有结论是"单帧存在性验证"，**没有误报率/漏报率**统计（样本不足以谈率）。
+2. Buff 图标：无素材，ROI 与图标匹配均未标定/未接入。
+3. 掉线/测谎弹窗：无私服素材，ROI 仍为设计占位；掉线由 capture 侧按"进程消失"处理，感知侧不参与。
+4. 小地图 `px_per_unit`、自身点/怪物点/传送门的颜色映射：未标定，`cam` 只是小地图内容像素位移。
+5. 地形配准：无底图产物，仍是"无底图快速判空"。
+6. 名字标签 `conf=None`：无字符模板，不编造相似度。
+7. 目标机型（集显笔记本）+ iGPU EP：未实测。
+8. 死亡弹窗模板只覆盖这一套私服 UI（WingsMS V1.34）；换版本/换皮肤必须重取模板并重跑 §15.5 的对照。
+
 

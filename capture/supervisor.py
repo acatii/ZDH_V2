@@ -12,6 +12,9 @@
 2. 只有"2s 窗口实测 fps < min_fps（且已无更差后端可退）"、"连续黑屏"、"失焦/最小化"
    才进入 L1 及以上；前两条分别对应 ``FPS_LOW`` 与 ``BLACK_SCREEN`` / ``FOCUS_LOST``；
 3. 回切（升级）需要"连续探测成功 + 最短停留时间"，避免反复抖动。
+4. **目标消失（``TARGET_GONE``）不进降级链**：换后端采不到同一个目标，重建/降级纯属浪费，
+   且会把整条链打死落到 L2（一次掉线就要人工复位）。因此目标消失只做三件事：
+   抬 ``TARGET_GONE``（L1 软暂停）→ 作废旧帧与旧几何 → 等目标回来后强制重建一次。
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from dataclasses import dataclass
 from core.contracts import FramePacket
 from core.slots import LatestSlot
 
+import capture.win32 as w32
 from capture.config import CaptureConfig
 from capture.frame import (
     BYTES_PER_PIXEL,
@@ -102,6 +106,7 @@ class CaptureSnapshot:
     alerts: tuple[str, ...]
     triggers: tuple[Trigger, ...]
     safety: SafetySnapshot
+    target_present: bool = True
 
     @property
     def paused(self) -> bool:
@@ -150,6 +155,12 @@ class CaptureCore:
         self._last_upgrade_probe_at = 0.0
         self._grab_ms: deque[float] = deque(maxlen=120)
         self._failed_backends: set[int] = set()
+        # ---- 目标存活（窗口/进程）状态 ----
+        self._target_hwnd = 0
+        self._target_pid = 0
+        self._target_missing = False
+        self._target_authoritative = False
+        self._next_target_poll_at = now
 
     # ------------------------------------------------------------------ 查询
 
@@ -212,6 +223,7 @@ class CaptureCore:
             alerts=tuple(self._alerts),
             triggers=self.triggers,
             safety=safety,
+            target_present=not self._target_missing,
         )
 
     def next_interval_ms(self) -> float:
@@ -245,6 +257,7 @@ class CaptureCore:
             self._opened = True
             self._backend_since = self._clock()
             self._fps_window_started_at = self._clock()
+            self._seed_target()
             return
 
     def close(self) -> None:
@@ -254,6 +267,96 @@ class CaptureCore:
         except Exception:  # noqa: BLE001
             pass
         self._opened = False
+
+    # ------------------------------------------------------------------ 目标存活
+
+    @property
+    def target_present(self) -> bool:
+        """目标窗口/进程是否仍在（无窗口模式恒 True）。"""
+        return not self._target_missing
+
+    @property
+    def target_hwnd(self) -> int:
+        """监督器侧记录的目标句柄（供日志/UI 排障）。"""
+        return self._target_hwnd
+
+    def _target_watch_enabled(self) -> bool:
+        """是否配置了具体目标窗口；整屏自检模式不做目标存活判定。"""
+        cfg = self._cfg
+        return bool(cfg.window_title_keyword or cfg.window_class)
+
+    def _seed_target(self) -> None:
+        """open 成功后记录目标句柄与 pid，供后续轮询比对。"""
+        if not self._target_watch_enabled():
+            self._target_hwnd = 0
+            self._target_pid = 0
+            self._target_missing = False
+            self._target_authoritative = False
+            return
+        hwnd = w32.find_window(self._cfg.window_title_keyword, self._cfg.window_class)
+        self._target_hwnd = int(hwnd)
+        self._target_pid = w32.window_pid(hwnd) if hwnd else 0
+
+    def poll_target(self, now: float) -> None:
+        """目标存活轮询：消失即抬 ``TARGET_GONE``（L1 软暂停），回来后强制重建一次。
+
+        三层检出，任何一层命中都算检出（全部是只读调用）：
+        1. 后端每次 ``grab`` 自查（``IsWindow`` + 进程存活），延迟 ≈ 1 帧；
+        2. 本方法按 ``target_poll_ms`` 兜底轮询，延迟 ≤ ``target_poll_ms``（默认 100ms）；
+        3. 目标回来时按关键字重新定位 → ``_recover(force=True)``（``generation+1``、旧帧作废）。
+        """
+        if not self._target_watch_enabled():
+            # 整屏自检模式：本层没有"目标窗口"的概念，因此**不碰**触发源——
+            # 后端若显式上报过 TARGET_GONE，由 feed 在恢复出帧时撤销。
+            return
+        if now < self._next_target_poll_at:
+            return
+        self._next_target_poll_at = now + self._cfg.target_poll_ms / 1000.0
+
+        status = w32.check_target(self._target_hwnd, self._target_pid)
+        if status is w32.TargetStatus.OK:
+            if self._target_missing:
+                self._revive_target(now, "target_back")
+            self._clear(Trigger.TARGET_GONE)
+            return
+        if status is w32.TargetStatus.UNAVAILABLE:
+            # 非 Windows / 尚未取到句柄：无法判定。此时**既不抬也不清**触发源——
+            # 后端已经明确上报过的"目标消失"不能被一个"判不了"覆盖掉。
+            return
+
+        # 句柄失效 / 进程退出：可能是"客户端重启、窗口重建"，按关键字再找一次。
+        cfg = self._cfg
+        hwnd = w32.find_window(cfg.window_title_keyword, cfg.window_class)
+        if hwnd and w32.check_target(hwnd, 0) is w32.TargetStatus.OK:
+            self._target_hwnd = int(hwnd)
+            self._target_pid = w32.window_pid(hwnd)
+            self._revive_target(now, "target_relocated")
+            self._clear(Trigger.TARGET_GONE)
+            return
+        self._mark_target_missing(now, f"{status.value}:{self.backend}")
+
+    def _mark_target_missing(self, now: float, reason: str, *, authoritative: bool = True) -> None:
+        """目标消失：抬触发源并作废旧帧；**不**动重建/降级计数。"""
+        if not self._target_missing:
+            self._alert(f"target_gone:{reason}")
+        self._target_missing = True
+        self._target_authoritative = self._target_authoritative or authoritative
+        self._raise(Trigger.TARGET_GONE, now)
+        # 目标没了，旧帧与旧几何一律作废：下游不得再用它们做坐标类决策。
+        self._last_frame = None
+        self._last_geometry = None
+        self._black_streak = 0
+        self._black_since = None
+        self._consecutive_failures = 0
+        self._rebuild_attempts = 0
+        self._last_new_frame_at = now
+
+    def _revive_target(self, now: float, reason: str) -> None:
+        """目标回来：新句柄意味着后端缓存全部作废，必须强制重建一次。"""
+        self._target_missing = False
+        self._target_authoritative = False
+        self._alert(reason)
+        self._recover(now, force=True)
 
     # ------------------------------------------------------------------ 主入口
 
@@ -265,11 +368,23 @@ class CaptureCore:
         if status is GrabStatus.NEW_FRAME and result.frame is not None:
             self._consecutive_failures = 0
             self._rebuild_attempts = 0
+            if self._target_missing and not self._target_authoritative:
+                # 后端自己恢复了出帧（例如窗口被重建后重新定位成功）；
+                # 若"消失"是监督器轮询给出的权威结论，则不允许被几帧画面推翻。
+                self._target_missing = False
+                self._clear(Trigger.TARGET_GONE)
+                self._alert("target_back")
             return self._accept_frame(result.frame, now)
 
         if status is GrabStatus.NO_NEW_FRAME:
             self._consecutive_failures = 0
             return self._reuse_last(now)
+
+        if status is GrabStatus.TARGET_GONE:
+            # 目标窗口/进程消失：本轮立刻抬 TARGET_GONE（同轮即发布 L1 + RELEASE_ALL），
+            # 并且**绝不**进入重建/降级计数——换后端也采不到同一个目标。
+            self._mark_target_missing(now, result.error or "target_gone", authoritative=False)
+            return None
 
         if status is GrabStatus.LOST:
             self._alert(f"lost:{self.backend}:{result.error or ''}")
@@ -285,9 +400,17 @@ class CaptureCore:
         return None
 
     def tick(self, now: float) -> None:
-        """周期性判据：帧年龄、失焦、帧率、长期无新帧、回切探测。"""
+        """周期性判据：目标存活、帧年龄、失焦、帧率、长期无新帧、回切探测。"""
         cfg = self._cfg
         frame = self._last_frame
+
+        # 目标存活（窗口句柄 / 进程）：最先判，目标没了其余判据全部失去意义。
+        self.poll_target(now)
+        if self._target_missing:
+            self._clear(Trigger.FRAME_TOO_OLD)
+            self._clear(Trigger.FPS_LOW)
+            self._clear(Trigger.BLACK_SCREEN)
+            return
 
         # 帧年龄（双阈值的第一档：暂停门限）
         if frame is not None:
@@ -321,7 +444,7 @@ class CaptureCore:
 
         # 长期无新帧：探测重建（区分"静止画面"与"链路僵死"）
         stale_ms = (now - self._last_new_frame_at) * 1000.0
-        if stale_ms > cfg.stale_suspect_ms and self._opened:
+        if stale_ms > cfg.stale_suspect_ms and self._opened and not self._target_missing:
             self._alert("stale_suspect")
             self._recover(now, force=True)
 
@@ -465,6 +588,7 @@ class CaptureCore:
         self._backend_since = now
         self._last_new_frame_at = now
         self._fps_window_started_at = now
+        self._seed_target()
         return True
 
     def _maybe_upgrade(self, now: float) -> None:
@@ -517,6 +641,7 @@ class CaptureCore:
         self._last_new_frame_at = now
         self._last_grab_times.clear()
         self._fps_window_started_at = now
+        self._seed_target()
 
     # ------------------------------------------------------------------ 小工具
 
@@ -537,6 +662,9 @@ class CaptureCore:
 
     def _state(self, now: float) -> SourceState:
         if not self._opened:
+            return SourceState.LOST
+        if self._target_missing:
+            # 源本身没坏，但目标没了 = 当前采集不可用；原因由 TARGET_GONE 触发源携带。
             return SourceState.LOST
         if self._triggers.get(Trigger.SOURCE_LOST) is not None:
             return SourceState.LOST

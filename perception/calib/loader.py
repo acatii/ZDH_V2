@@ -22,6 +22,15 @@ from typing import Any, Mapping
 SCHEMA_VERSION = "perception.calib/1"
 DEFAULT_PROFILE_ID = "win10_1280x720_100pct_default"
 DEFAULT_CALIB_PATH = Path(__file__).resolve().parent / f"calib_{DEFAULT_PROFILE_ID}.json"
+#: 仓库根：标定里的资产路径（模板 PNG 等）一律相对它，避免依赖当前工作目录。
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def resolve_asset(path: str | Path) -> Path:
+    """把标定里的相对路径解析成绝对路径（绝对路径原样返回）。"""
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else REPO_ROOT / candidate
+
 
 _FILL_DIRS = ("ltr", "rtl", "ttb", "btb")
 _MINIMAP_MODES = ("scrolling", "static_map")
@@ -111,10 +120,24 @@ class Rect:
 
 
 @dataclass(frozen=True, slots=True)
+class ModalTemplateCfg:
+    """弹窗模板（真截图截取）：``path`` 相对仓库根，``match_min`` 是 NCC 门限。
+
+    ``search_pad`` 允许模板在 ROI 内小幅平移（私服弹窗位置固定，但换分辨率/皮肤会偏，
+    留几像素余量比"位置偏 1px 就漏报"划算）。
+    """
+
+    path: str
+    match_min: float
+    search_pad: int
+
+
+@dataclass(frozen=True, slots=True)
 class AnomalyRoi:
     death_modal: Rect
     lie_modal: Rect
     disconnect_modal: Rect
+    death_template: ModalTemplateCfg | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +461,15 @@ def _parse_buff_bar(raw: Any, path: str) -> BuffBarRoi:
     return bar
 
 
+def _parse_modal_template(raw: Any, path: str) -> ModalTemplateCfg:
+    _keys(raw, path, required=("path", "match_min", "search_pad"))
+    return ModalTemplateCfg(
+        path=_str(raw, "path", path),
+        match_min=_float(raw, "match_min", path, 0.0, 1.0),
+        search_pad=_int(raw, "search_pad", path, 0),
+    )
+
+
 def _parse_roi_cfg(raw: Any) -> RoiCfg:
     path = "roi"
     _keys(
@@ -447,7 +479,17 @@ def _parse_roi_cfg(raw: Any) -> RoiCfg:
     )
     anomaly_path = f"{path}.anomaly"
     anomaly_raw = raw["anomaly"]
-    _keys(anomaly_raw, anomaly_path, required=("death_modal", "lie_modal", "disconnect_modal"))
+    _keys(
+        anomaly_raw,
+        anomaly_path,
+        required=("death_modal", "lie_modal", "disconnect_modal"),
+        optional=("death_template",),
+    )
+    template = (
+        _parse_modal_template(anomaly_raw["death_template"], f"{anomaly_path}.death_template")
+        if "death_template" in anomaly_raw
+        else None
+    )
     return RoiCfg(
         hp_bar=_parse_roi(raw["hp_bar"], f"{path}.hp_bar"),
         mp_bar=_parse_roi(raw["mp_bar"], f"{path}.mp_bar"),
@@ -461,6 +503,7 @@ def _parse_roi_cfg(raw: Any) -> RoiCfg:
             disconnect_modal=_parse_rect(
                 anomaly_raw["disconnect_modal"], f"{anomaly_path}.disconnect_modal"
             ),
+            death_template=template,
         ),
     )
 
