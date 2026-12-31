@@ -122,6 +122,29 @@ def _freeze_int_float_map(src: Mapping[int, float] | None) -> Mapping[int, float
     return MappingProxyType({int(k): float(v) for k, v in src.items()})
 
 
+def _as_float_pair(name: str, value: tuple[float, float]) -> tuple[float, float]:
+    """把区间字段归一化为 ``(下限, 上限)`` 二元组，并保证 ``下限 <= 上限``。
+
+    传入 list / 元组子类都会被复制成新的 tuple，构造后外部再改原容器也不影响契约。
+    """
+    pair = tuple(float(v) for v in value)
+    if len(pair) != 2:
+        raise ValueError(f"{name} 必须是 (下限, 上限) 二元组，实际 {value!r}")
+    if pair[0] > pair[1]:
+        raise ValueError(f"{name} 必须满足 下限 <= 上限，实际 {value!r}")
+    return pair
+
+
+def _as_int_pair(name: str, value: tuple[int, int]) -> tuple[int, int]:
+    """整数区间字段的归一化（毫秒类参数），规则同 ``_as_float_pair``。"""
+    pair = tuple(int(v) for v in value)
+    if len(pair) != 2:
+        raise ValueError(f"{name} 必须是 (下限, 上限) 二元组，实际 {value!r}")
+    if pair[0] > pair[1]:
+        raise ValueError(f"{name} 必须满足 下限 <= 上限，实际 {value!r}")
+    return pair
+
+
 # --------------------------------------------------------------------------------------
 # 采集 / 感知
 # --------------------------------------------------------------------------------------
@@ -243,6 +266,10 @@ class EdgePrecondition:
     tag: str = "none"
     details: tuple[tuple[str, str], ...] = ()
 
+    def __post_init__(self) -> None:
+        # 深一层归一化：列表/可迭代都会被复制成不可变 tuple，杜绝构造后被外部 append
+        object.__setattr__(self, "details", tuple((str(k), str(v)) for k, v in self.details))
+
 
 @dataclass(frozen=True, slots=True)
 class EdgeSpec:
@@ -260,6 +287,10 @@ class EdgeSpec:
     dynamic_sensitivity: float
     can_drop_down: bool
     geom_key: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "takeoff_window", _as_float_pair("takeoff_window", self.takeoff_window))
+        object.__setattr__(self, "landing_range", _as_float_pair("landing_range", self.landing_range))
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +350,11 @@ class SkillKeySpec:
     requires_mob: bool
     mp_cost: float
     cd_ms: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "hold_ms_range", _as_int_pair("hold_ms_range", self.hold_ms_range)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,13 +439,20 @@ class KeyPulse:
 
 @dataclass(frozen=True, slots=True)
 class ShellCommand:
-    """下发给硬件安全壳的理想指令；cmd_id 幂等，重发不会二次执行。"""
+    """下发给硬件安全壳的理想指令；cmd_id 幂等，重发不会二次执行。
+
+    安全校验（构造期即拒绝，不留到运行期）：
+    - ``charge_keys`` 必须 ⊆ ``desired_holds``：只有本指令真的按住的键才可能是 charge 语义；
+    - ``hold_exempt_keys`` 必须 ⊆ ``charge_keys``：Longest-Hold 豁免只允许挂在 charge 语义上，
+      否则任何上层都能把任意键标成“豁免”从而绕过看门狗（这是最危险的越权路径）。
+    """
 
     cmd_id: int
     priority: int
     desired_holds: tuple[str, ...] = ()
     pulses: tuple[KeyPulse, ...] = ()
     hold_exempt_keys: tuple[str, ...] = ()
+    charge_keys: tuple[str, ...] = ()
     max_hold_guard_ms: int = 0
     release_all: bool = False
     trigger_source: TriggerSource | str = TriggerSource.SW_CMD
@@ -417,9 +460,23 @@ class ShellCommand:
     issued_at: float = 0.0
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "desired_holds", tuple(self.desired_holds))
+        holds = tuple(self.desired_holds)
+        charge = tuple(self.charge_keys)
+        exempt = tuple(self.hold_exempt_keys)
+        object.__setattr__(self, "desired_holds", holds)
         object.__setattr__(self, "pulses", tuple(self.pulses))
-        object.__setattr__(self, "hold_exempt_keys", tuple(self.hold_exempt_keys))
+        object.__setattr__(self, "charge_keys", charge)
+        object.__setattr__(self, "hold_exempt_keys", exempt)
+
+        if not set(charge) <= set(holds):
+            illegal = sorted(set(charge) - set(holds))
+            raise ValueError(f"charge_keys 必须是 desired_holds 的子集，未按住的键: {illegal}")
+        if not set(exempt) <= set(charge):
+            illegal = sorted(set(exempt) - set(charge))
+            raise ValueError(
+                "hold_exempt_keys 只能豁免已声明为 charge 语义的键（豁免必须与蓄力绑定），"
+                f"非法键: {illegal}"
+            )
 
 
 @dataclass(frozen=True, slots=True)

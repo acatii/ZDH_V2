@@ -21,9 +21,11 @@ from config.physics_resolver import (
 from core.contracts import (
     SCHEMA_VERSION,
     EdgeBook,
+    EdgePrecondition,
     EdgeSpec,
     EdgeSummary,
     ShellCommand,
+    SkillKeySpec,
     SkillParamLedger,
     StepOutput,
     WorldSnapshot,
@@ -286,3 +288,135 @@ def test_beta_smooth_rate_shrinks_small_samples() -> None:
     assert beta_smooth_rate(9, 10) == pytest.approx(10.0 / 12.0)
     # 计数错乱时被夹住，不抛异常也不返回负数
     assert beta_smooth_rate(-5, 10) == pytest.approx(1.0 / 12.0)
+
+
+# --------------------------------------------------------------------------------------
+# 评审整改回归：时序不变式 / 区间归一化 / 安全壳构造校验
+# --------------------------------------------------------------------------------------
+
+
+def test_drop_total_frames_is_derived_from_seconds() -> None:
+    """总帧必须由秒派生，不允许手写，否则 0.24s 与 15 帧(0.25s) 互相矛盾。"""
+    assert timing.DROP_TOTAL_FRAMES == timing.sec_to_frames(timing.DROP_TOTAL_SEC)
+    assert abs(timing.frames_to_sec(timing.DROP_TOTAL_FRAMES) - timing.DROP_TOTAL_SEC) <= (
+        0.5 / timing.FRAME_HZ + 1e-9
+    )
+    segment_frames = timing.DROP_PRESS_FRAMES + timing.DROP_JUMP_FRAMES + timing.DROP_POST_JUMP_FRAMES
+    assert abs(timing.DROP_TOTAL_FRAMES - segment_frames) <= timing.SEGMENT_FRAME_ROUNDING_TOLERANCE
+    assert timing.DROP_TOTAL_SEC == pytest.approx(
+        timing.DROP_PRESS_SEC + timing.DROP_JUMP_MS / 1000.0 + timing.DROP_POST_JUMP_SEC
+    )
+    assert timing.DROP_AIR_LOCK_SEC >= timing.DROP_TOTAL_SEC
+
+
+def test_timing_module_self_check_passes_on_import() -> None:
+    timing._assert_timing_invariants()  # 幂等，且不依赖 pytest 的断言改写
+
+
+def _edge_spec_kwargs() -> dict[str, object]:
+    return {
+        "edge_id": "e1",
+        "kind": "jump_up",
+        "src_platform": 1,
+        "dst_platform": 2,
+        "takeoff_window": (0.0, 0.05),
+        "precondition": EdgePrecondition(tag="none"),
+        "expected_airtime_sec": 0.5,
+        "landing_range": (-8.0, 8.0),
+        "timeout_sec": 1.2,
+        "dynamic_sensitivity": 0.3,
+        "can_drop_down": False,
+        "geom_key": "jump_up|dx=128|dy=0",
+    }
+
+
+def test_edge_spec_normalizes_ranges_to_tuples() -> None:
+    kwargs = _edge_spec_kwargs()
+    kwargs["takeoff_window"] = [0, 0.05]  # type: ignore[assignment]
+    kwargs["landing_range"] = [-8, 8]  # type: ignore[assignment]
+    spec = EdgeSpec(**kwargs)  # type: ignore[arg-type]
+    assert spec.takeoff_window == (0.0, 0.05)
+    assert spec.landing_range == (-8.0, 8.0)
+    assert isinstance(spec.takeoff_window, tuple) and isinstance(spec.landing_range, tuple)
+
+
+@pytest.mark.parametrize("field_name", ["takeoff_window", "landing_range"])
+def test_edge_spec_rejects_inverted_or_malformed_range(field_name: str) -> None:
+    kwargs = _edge_spec_kwargs()
+    kwargs[field_name] = (1.0, -1.0)
+    with pytest.raises(ValueError):
+        EdgeSpec(**kwargs)  # type: ignore[arg-type]
+    kwargs[field_name] = (0.0, 1.0, 2.0)
+    with pytest.raises(ValueError):
+        EdgeSpec(**kwargs)  # type: ignore[arg-type]
+
+
+def test_edge_precondition_details_are_deep_copied() -> None:
+    source = [["min_mp", "50"]]
+    pre = EdgePrecondition(tag="mp_ok", details=source)  # type: ignore[arg-type]
+    source.append(["late", "mutation"])
+    source[0][1] = "0"
+    assert pre.details == (("min_mp", "50"),)
+    assert isinstance(pre.details, tuple) and isinstance(pre.details[0], tuple)
+
+
+def test_skill_key_spec_hold_range_is_normalized_and_validated() -> None:
+    kwargs: dict[str, object] = {
+        "key": "a",
+        "kind": "single",
+        "hold_mode": "tap",
+        "hold_ms_range": (30, 60),
+        "release_grace_ms": 10,
+        "direction": "front",
+        "range_min_max": (0.0, 240.0),
+        "combo_steps": 1,
+        "jump_attack_prob": 0.0,
+        "requires_mob": True,
+        "mp_cost": 10.0,
+        "cd_ms": 600,
+    }
+    kwargs["hold_ms_range"] = [30, 60]  # type: ignore[assignment]
+    spec = SkillKeySpec(**kwargs)  # type: ignore[arg-type]
+    assert spec.hold_ms_range == (30, 60)
+    assert isinstance(spec.hold_ms_range, tuple)
+
+    kwargs["hold_ms_range"] = (60, 30)
+    with pytest.raises(ValueError):
+        SkillKeySpec(**kwargs)  # type: ignore[arg-type]
+
+
+def test_shell_command_rejects_exemption_without_charge_semantics() -> None:
+    """没声明 charge 就申请豁免 = 绕过看门狗，必须构造期直接拒绝。"""
+    with pytest.raises(ValueError):
+        ShellCommand(cmd_id=1, priority=1, desired_holds=("a",), hold_exempt_keys=("a",))
+
+
+def test_shell_command_rejects_charge_key_that_is_not_held() -> None:
+    with pytest.raises(ValueError):
+        ShellCommand(cmd_id=1, priority=1, desired_holds=("a",), charge_keys=("b",))
+
+
+def test_shell_command_rejects_exempt_key_outside_charge_keys() -> None:
+    with pytest.raises(ValueError):
+        ShellCommand(
+            cmd_id=1,
+            priority=1,
+            desired_holds=("a", "b"),
+            charge_keys=("a",),
+            hold_exempt_keys=("b",),
+        )
+
+
+def test_shell_command_accepts_bound_charge_exemption() -> None:
+    cmd = ShellCommand(
+        cmd_id=1,
+        priority=1,
+        desired_holds=["skill"],
+        charge_keys=["skill"],
+        hold_exempt_keys=["skill"],
+        max_hold_guard_ms=1200,
+    )
+    assert cmd.desired_holds == ("skill",)
+    assert cmd.charge_keys == ("skill",)
+    assert cmd.hold_exempt_keys == ("skill",)
+    assert set(cmd.hold_exempt_keys) <= set(cmd.charge_keys) <= set(cmd.desired_holds)

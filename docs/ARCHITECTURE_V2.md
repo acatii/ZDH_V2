@@ -112,7 +112,7 @@ StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConf
 | `SkillKeySpec` | skills | 技能按键/节流参数（`hold_mode` 三语义、`direction`、`range_min_max`、`cd_ms`） |
 | `SkillParamLedger` | skills | 参数账单，`format_one_line()` 输出固定一行 |
 | `SkillRequest` / `SkillOutcome` | decision ↔ skills | 请求/回报（含退出原因码、超时、外部打断、`resume_hint`） |
-| `KeyPulse` / `ShellCommand` / `ShellFeedback` | hardware_shell | 幂等 `cmd_id`、优先级、`trigger_source`、`raw_pin_level` |
+| `KeyPulse` / `ShellCommand` / `ShellFeedback` | hardware_shell | 幂等 `cmd_id`、优先级、`trigger_source`、`raw_pin_level`；`hold_exempt_keys ⊆ charge_keys ⊆ desired_holds` 构造期强校验 |
 | `ReplayRecord` | memory | 带 `dirty`/`physics_signature`/`geom_key`/`energy`/`rest_state`/`external_interference`/`rng_seed` |
 | `StepOutput` | core | `ideal_cmd` + `ledger` + `active_edge_id` + `state_tag` |
 
@@ -130,7 +130,9 @@ StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConf
 
 配套约束：
 - `release_all=True` 的指令优先级最高，任何场景都可立刻全部抬键；
-- `hold_exempt_keys` 只允许出现在 `charge` 语义的技能上，其它技能滥用在评审中直接打回；
+- **豁免必须与蓄力绑定（构造期强制）**：`ShellCommand` 要求 `hold_exempt_keys ⊆ charge_keys ⊆ desired_holds`；
+  未声明 charge 就豁免、charge 键没被按住、豁免键不在 charge 集合内，三种越权组合一律 `ValueError` 拒绝构造。
+  这是防止上层把任意键标成“豁免”从而绕过 400ms 看门狗的硬闸，靠评审骂人是不够的；
 - `priority` 由 decision 给出，安全壳只认数值，不认来源（`trigger_source` 仅用于日志与回填）。
 
 ## 6. `drop_down` 三段下跳时序
@@ -141,9 +143,14 @@ StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConf
 t=0.00s  ── ① 按下「下」键            DROP_PRESS_SEC      = 0.10s  (6 帧)
 t=0.10s  ── ② 「下」保持中，点按「跳」  DROP_JUMP_MS        = 60ms   (4 帧)
 t=0.16s  ── ③ 跳起后继续按住「下」      DROP_POST_JUMP_SEC  = 0.08s  (5 帧)   ← 保证穿越平台而非原地小跳
-t=0.24s  ── 动作段结束
+t=0.24s  ── 动作段结束  DROP_TOTAL_SEC = 0.24s → DROP_TOTAL_FRAMES = 14 帧（派生，非手写）
 t≤0.49s  ── ④ 空中锁定，禁止任何跳跃类指令  DROP_AIR_LOCK_SEC = 0.25s (15 帧)
 ```
+
+总帧 `DROP_TOTAL_FRAMES` **必须由 `sec_to_frames(DROP_TOTAL_SEC)` 派生**：手写 6+4+5=15 帧会与 0.24s 自相矛盾。
+分段帧各自四舍五入后相加（6+4+5=15）与总帧（14）允许相差 1 帧，这是唯一允许的取整差。
+`config/timing.py` 导入时执行 `_assert_timing_invariants()` 自检（秒值之和、帧-秒半帧误差、空中锁定覆盖整段），
+常量被人改错时**启动即崩**，不允许带病跑 60Hz 闭环。
 
 FSM 要求：
 - `enter` 记录 `drop_started_at`，`tick` 只按 `snapshot.captured_at` 推进，**不得用真实 sleep**；

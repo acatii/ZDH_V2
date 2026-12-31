@@ -1,0 +1,321 @@
+# ZDH_V2 测试与验收计划（M1~M5 可量化口径）
+
+> 维护者：测试与数据分析（测试/机制/数据）
+> 基线：`main` @ `9edffc9`（M0 地基与契约）
+> 定位：**本文是唯一的验收口径。** 任何“跑通了”“感觉快了”都不算通过，只有本文指标达到阈值并留下证据才算通过。
+> 权限边界：测试侧只写 `tests/` 与本文；发现核心业务代码缺陷**一律退回核心架构修复**，测试侧只保留现场（replay 片段 + 日志 + 复现步骤），不改业务代码。
+
+---
+
+## 0. 结论速览（当前状态）
+
+| 里程碑 | 状态 | 阻断项 |
+|--------|------|--------|
+| M0 地基与契约 | ✅ 通过 | 无（`python -m pytest -q` → 173 passed） |
+| M1 感知闭环 | ⬜ 未开始 | 采集/感知/世界模型尚无实现，本计划指标待建 |
+| M2 路书与执行 | ⬜ 未开始 | `teleport_dist` 等 6 项未标定 ⇒ 传送边必须禁用 |
+| M3 安全与拟人化 | ⬜ 未开始 | 物理缩放规则（`speed_pct → climb_speed`）为工程假设，需本阶段实测裁决 |
+| M4 记忆与巩固 | ⬜ 未开始 | `replay_v2` 落盘格式未定稿 |
+| M5 产品化 + 离线巩固器 A/B | ⬜ 未开始 | A/B 口径已定稿（见 §7.2） |
+
+---
+
+## 1. 总则
+
+### 1.1 三层测试，缺一不算通过
+
+| 层 | 名称 | 运行方式 | 判定 | 谁来跑 |
+|----|------|----------|------|--------|
+| L1 | 单元/契约 | `python -m pytest -q` | 全绿、零 skip、零 xfail | 每次提交 + CI |
+| L2 | 回放回归（replay_v2） | 固定快照序列 + 固定 `rng_seed` 离线重跑 | 逐帧 `StepOutput` diff = 0 | 每次涉及 core/skills/decision 的提交 |
+| L3 | 实机/硬件 | 真机 + 黑匣子采集 | 本文各阶段量化指标达标 | 阶段验收时，至少 3 轮独立 session |
+
+### 1.2 铁律（测试侧自我约束）
+
+1. **数据说话**：任何结论必须附样本量 `n` 与前提条件；`n` 不足时结论只允许写“数据不足”。
+2. **可复现优先**：不能离线复现的问题，先补 replay 采集能力，再谈修复；禁止“重启一下就好了”结案。
+3. **不猜参数**：缺少标定值的项（如 `teleport_dist`）在测试里只能用“功能被禁用/回退”的断言，绝不写猜测阈值。
+4. **只测不改**：测试侧不修业务代码；缺陷退回核心架构，并附最小复现。
+
+### 1.3 M0 基线结果（本次实跑，完整记录）
+
+```
+$ python -m pytest -q
+........................................................................ [ 41%]
+........................................................................ [ 83%]
+.............................                                            [100%]
+173 passed in 8.32s
+```
+
+> 复跑（字节码缓存已热）实测 `173 passed in 1.38s`；耗时随机器波动，**通过判据只看 passed 数与 0 skip/0 xfail**，不看秒数。
+
+- `tests/test_m0_contracts.py`：20 个测试函数 / 27 个用例（既有，未改动）。
+- `tests/test_m0_smoke.py`：54 个测试函数 / 146 个用例（本次新增）。
+- 运行环境：Windows / Python 3.11+ / pytest ≥ 7，`pyproject.toml` 已设 `pythonpath=["."]`、`testpaths=["tests"]`。
+- 零 IO 声明：仅 `test_m0_smoke.py` 读取 `config/physics_profile.json` 做真相源校验，其余全部内存对象。
+
+冒烟覆盖矩阵：
+
+| 验收要求 | 覆盖用例（`tests/test_m0_smoke.py`） | 关键断言 |
+|----------|--------------------------------------|----------|
+| 全部契约不可变 | `test_contract_every_field_rejects_assignment`（参数化 20 份契约） | 逐字段 `setattr` 必抛 `FrozenInstanceError`；未知属性亦拒绝 |
+| 契约字段完整性 | `test_contract_field_snapshot`、`test_contract_registry_matches_expectation` | 字段名+顺序快照；`__all__` 常量表与测试登记表双向一致（漏登记=漏测试） |
+| `SkillKeySpec` 三语义 | `test_hold_mode_has_exactly_three_semantics`、`test_skill_key_spec_accepts_each_hold_mode` | `HoldMode` 恰为 `tap/hold/charge`；`hold_ms_range` 上界 ≥ 下界 |
+| `ShellCommand` 豁免字段 | `test_shell_command_default_has_no_hold_exemption`、`test_shell_command_charge_exemption_is_explicit` | 默认 `hold_exempt_keys=()`；豁免键必须 ⊂ 本指令按住的键；`release_all` 可独立成立 |
+| `format_one_line()` 固定一行 | `test_ledger_one_line_exact_format`、`..._is_single_line_and_repeatable`、`..._ignores_mapping_order`、`..._empty_fields_render_dash` | 逐字符锁定整行；无 `\n`；键排序无关；空表输出 `-` |
+| `ReplayRecord` 脏标记 + 指纹 | `test_replay_record_dirty_has_no_default`、`..._fingerprint_fields_present`、`..._dirty_reasons_are_auditable` | `dirty` 无默认值（缺参即 `TypeError`）；`{physics_signature}\|{geom_key}` 可无损拆回 |
+| `LatestSlot` 覆盖/过期/失效 | `test_latest_slot_overwrite_returns_previous_and_bumps_version`、`..._read_does_not_clear`、`..._invalidate_makes_value_stale`、`..._never_queues_old_frames` | 覆盖返回旧值；`version` 单调；`invalidate()` 后读到 `None` 且 `version` 前进；写 100 次只留最后 1 个 |
+| `FailCode` 未知码兜底 + 分钟聚合 | `test_failcode_has_unknown_fallback_member`、`test_aggregator_rejects_unknown_code_type`、`..._minute_boundary_and_window`、`..._accumulates_multiple_codes_and_counts`、`..._is_replay_deterministic` | `UNKNOWN` 存在；自造字符串必 `ValueError`/`TypeError`（不静默吞）；60.0s 跨分钟、窗口裁剪、负 count 拒绝、同序列同结果 |
+| 真相源恰 7 项实测 | `test_profile_json_declares_exactly_seven_measured_fields`、`..._uncalibrated_fields_have_no_guessed_value`、`..._loader_agrees_with_json`、`..._rejects_guessed_value` | 实测集合恰为 7 项且数值逐一锁定；未标定 6 项 `value=null`；反例文件必须报错 |
+| 物理解析器合法换算/非法兜底/指纹敏感 | `test_legal_percent_scales_only_documented_keys`、`test_illegal_percent_falls_back_with_explicit_evidence`（12 组非法输入）、`test_signature_differs_for_different_speed_and_jump`、`..._only_depends_on_values_and_percent` | 仅 `max_speed/climb_speed` 随 `speed_pct`、`jump_speed` 随 `jump_pct`；`gravity/drag/push/obs_lag` 不变；非法输入回退 100% 且带 `fallback_default` 证据与项名；4 组组合指纹互不相同 |
+| 几何桶三类键/绳底 5 档/指纹隔离/平滑 | `test_three_action_bucket_key_formats`、`test_climb_edge_five_tiers`（12 组边界）、`test_climb_edge_tiers_cover_all_labels`、`test_bucket_isolation_by_physics_signature`、`test_beta_smooth_rate_math`（8 组） | `climb_up/jump_up/jump_across` 键格式；`safe≤16 < mid≤32 < tight≤48 < off_near≤96 < off_far` + `unk`=6 档全覆盖；不同指纹必得不同桶键；`(s+1)/(t+2)` 且永不等于 1.0 |
+
+### 1.4 M0 遗留问题（已上报核心架构，不在测试侧修）
+
+| # | 问题 | 证据 | 影响面 | 建议 |
+|---|------|------|--------|------|
+| M0-1 | 任务书提到的 `TaskItem` 契约在 `core/contracts.py` 与 `docs/ARCHITECTURE_V2.md §4` 中均不存在 | `EXPECTED_FIELDS` 无法登记该项；`grep TaskItem` 无命中 | 若 decision 层后续需要任务队列契约，属缺失；若任务书写错则无影响 | 由核心架构裁定：补契约（升 `SCHEMA_VERSION`）或澄清任务书 |
+| M0-2 | `FailCode` 无“未知码 → `UNKNOWN`”的强转函数，`FailCodeAggregator.record()` 收到字符串直接 `TypeError` | `test_aggregator_rejects_unknown_code_type`、`test_failcode_has_unknown_fallback_member` | 若 M3 后存在外部来源（串口/下位机日志字符串）直接喂聚合器，会抛异常打断 60Hz 闭环 | M1 前补 `coerce_failcode(raw) -> FailCode`（未知落 `UNKNOWN` 并记 `dirty_reasons`），或明确规定“聚合器只接受枚举”并在边界层拦住 |
+| M0-3 | `LatestSlot` 无时间戳/TTL，“过期”只能靠 `invalidate()` + `version` 判断 | `test_latest_slot_read_does_not_clear`、`..._invalidate_makes_value_stale` | 感知侧若需“帧年龄”判断，必须读 `FramePacket.captured_at`，槽本身不给答案 | 建议维持现状（槽只管搬运，年龄由字段算）；若 M1 出现“消费端忘了看新鲜度”类缺陷，再评估加 `put(value, at)` |
+| M0-4 | 物理缩放规则为工程假设：`speed_pct → max_speed/climb_speed`、`jump_pct → jump_speed`，`gravity/drag_accel/push_accel` 不随 UI 变化 | `test_legal_percent_scales_only_documented_keys` 只锁定“当前实现如此”，不能证明“游戏真的如此” | 假设错误 ⇒ 所有路书 `takeoff_window`/`landing_range` 与桶内参数整体失真 | M3 用实机实测裁决（方法见 §5.1）；校验不通过则改缩放规则并同步本文与测试 |
+| M0-5 | `ReplayRecord` 无内部一致性校验：`dirty=True` 但 `dirty_reasons=()` 也能构造成功 | `test_replay_record_dirty_has_no_default` 只验证 `dirty` 无默认值；*_reasons* 字段仅做 tuple 冻结 | M4/M5 依赖 `dirty_reasons` 做样本审计与丢弃原因分布，缺失原因会变成“不知道为什么脏” | `__post_init__` 增加断言：`dirty=True ⇒ dirty_reasons 非空`，`dirty=False ⇒ 为空`（升 `SCHEMA_VERSION` 前先裁定） |
+| M0-6 | `ShellCommand` 未强制 `hold_exempt_keys ⊆ desired_holds`，也未与 `charge` 语义绑定 | `test_shell_command_charge_exemption_is_explicit` 只能断言“样例自己守规矩”，类本身不校验 | 安全影响：误写一个豁免键 ⇒ 该键永不触发 Longest-Hold 抬键，属“核心崩了键还按着”的直接诱因 | `__post_init__` 校验子集关系；`charge` 语义绑定放在 skills 侧 `SkillKeySpec` 与 `ShellCommand` 的构造单点校验 |
+
+> 说明：M0-1~M0-6 均不构成 M0 退出阻断（当前无调用方），但必须在 M1 设计评审前裁定，否则会以“边界层语义不明”的形态进入运行期。
+
+---
+
+## 2. 指标通用定义
+
+- **成功率**：`成功次数 / 尝试次数`；同时给出 `beta_smooth_rate(成功, 尝试)`（Beta(1,1) 平滑）用于小样本比较。
+- **分位数**：`p50 / p95 / p99`，样本量 `n ≥ 200` 才允许报 p99。
+- **置信区间**：bootstrap 1000 次重采样；按**桶/会话**聚类重采样，禁止按帧重采样（帧间强相关，会低估方差）。
+- **显著性**：配对设计用 McNemar（成功率）/ Wilcoxon signed-rank（连续量）；`p < 0.05`。
+- **效应量优先于 p 值**：先看差值 Δ 与其 95% CI，`CI` 跨 0 一律视为“未证明”。
+- **样本量下限**：单桶 `n ≥ 30` 才进入统计；全局 `n ≥ 300` 才允许下“优于/劣于”结论。
+- **前提必写**：地图、移速/跳跃%、分辨率、帧率、是否开 Overlay、session 数。
+
+---
+
+## 3. M1 感知闭环（capture + perception + world_model）
+
+| ID | 指标 | 阈值 | 测量方法 | 样本量 |
+|----|------|------|----------|--------|
+| M1-1 | 单帧抓屏耗时 p95 | ≤ 6.0 ms（60Hz 预算 16.67 ms 的 36%） | 黑匣子逐帧埋点，同一进程内单调时钟 | ≥ 3000 帧 |
+| M1-2 | 抓屏帧率稳定性 | 有效帧率 ≥ 58 fps，且 1 分钟内 `>33ms` 的间隔 ≤ 0.5% | 黑匣子 `FramePacket.frame_seq` 差分 | 连续 10 分钟 |
+| M1-3 | 单槽积压 | `consumer.version` 与最新 `version` 差值 ≤ 1 的帧占比 ≥ 99.9%，积压（差值 > 2）次数 = 0 | `LatestSlot.version` 采样 | ≥ 3000 帧 |
+| M1-4 | 水平定位误差 | 静止：p95 ≤ 1 px；匀速移动：MAE ≤ 2 px | 与录制视频逐帧人工标注真值对比 | ≥ 500 帧 / 3 张图 |
+| M1-5 | VR 夹边误判 | 误夹边率 ≤ 0.1%，漏夹边率 ≤ 0.5% | 到达地图左右边界的标注片段 | ≥ 200 次边界事件 |
+| M1-6 | 探测分歧告警 | `probe_y_disagreement` 超阈时 `PROBE_DISAGREE` 召回 100%、误报 ≤ 2% | 注入分歧的合成序列 + 实机片段 | ≥ 100 次注入 |
+| M1-7 | 失焦/黑屏检测 | `INPUT_UNFOCUSED` / 黑屏帧（`is_black`）召回 100%，误报 = 0 | 人为切窗/遮挡/最小化 | 各 ≥ 50 次 |
+| M1-8 | 感知快/慢线时延 | 快线 p95 ≤ 4 ms，慢线 p95 ≤ 30 ms | 埋点 | ≥ 1000 帧 |
+| M1-9 | 离线回放一致性 | 同录制 + 同标定 + 同模型 ⇒ 逐帧 `WorldSnapshot` diff = 0（浮点按位相等） | `replay_v2` 双跑比对 | 3 段 × 60 s |
+| M1-10 | 地图切换识别 | `MAP_CHANGED` 检测延迟 ≤ 3 帧，漏报 0 | 换图片段 | ≥ 20 次 |
+
+退出判据：M1-1~M1-10 全达标，且 L2 回放 0 分叉。
+
+---
+
+## 4. M2 路书与执行（roadbook + skills + decision）
+
+### 4.1 阶段 A 烘焙质量
+
+| ID | 指标 | 阈值 | 方法 |
+|----|------|------|------|
+| M2-1 | 平台/梯子识别召回 | ≥ 98%；误检 ≤ 2 个/图 | 3 张图人工标注全量核对（逐图给混淆矩阵） |
+| M2-2 | 连通性正确率 | 100%（不允许错边进入 `EdgeBook`） | 人工对着地图逐边核对 |
+| M2-3 | 烘焙耗时 | 单图 ≤ 10 s（低频操作，但用户感知明显） | 计时 |
+| M2-4 | 未标定项使用 | `teleport` 边数量 = 0（`teleport_dist` 未标定期间），除非 `EdgeSpec` 中显式标注保守值并记录 | 产物审计：`EdgeBook.teleport_edges()` 必须为空 |
+
+### 4.2 执行成功率
+
+| ID | 指标 | 阈值 | 方法 |
+|----|------|------|------|
+| M2-5 | 单图到点成功率 | 20 次连续循环 ≥ 18 次（≥ 90%），无单次卡死 > 10 s | 实机 |
+| M2-6 | 单边成功率（按桶） | 每个 `{physics_signature}\|{geom_key}` 桶成功率 ≥ 90%（`n ≥ 20`） | `ReplayRecord` 统计 |
+| M2-7 | `drop_down` 三段时序偏差 | 三个时间点各 ≤ ±1 帧（16.7 ms），20 次采样 100% 命中 | 硬件侧打点 |
+| M2-8 | 落点误差 | `p95 ≤ landing_tolerance_px`（当前未标定 ⇒ 先用 `p95 ≤ 8 px` 作为临时门槛，标定后替换） | 落地帧世界坐标 vs `landing_range` |
+| M2-9 | 卡住处置 | `STUCK` 检出延迟 ≤ 1.0 s，3 s 内自恢复率 ≥ 90% | 人为注入卡墙场景 ≥ 20 次 |
+
+退出判据：M2-5 与 M2-6 同时达标，且 M2-2 = 100%。
+
+---
+
+## 5. M3 安全与拟人化（hardware_shell + humanize + interrupts + 黑匣子）
+
+| ID | 指标 | 阈值 | 方法 |
+|----|------|------|------|
+| M3-1 | 看门狗抬键 | 指令断流后 ≤ 0.4 s + 1 帧（≈417 ms）内全部抬键，20/20 | 硬件电流/示波器实测，非日志自证 |
+| M3-2 | Longest-Hold | 单键持续按住超 `max_hold_guard_ms` 必抬键；`charge` 豁免项 0 误杀 | 20 次篡改指令注入 |
+| M3-3 | `release_all` 延迟 | 决策发出 → 物理全释放 ≤ 50 ms | 示波器 |
+| M3-4 | `cmd_id` 幂等 | 同一 `cmd_id` 重发 100 次，物理只执行 1 次 | 硬件计数 |
+| M3-5 | 拟人化单调不提速 | 同种子逐帧 diff = 0；动作间隔不低于物理可达上限（不允许“加速”）；间隔分布与人类样本 KS 检验 `p ≥ 0.05` | 人类样本 ≥ 2000 次动作 |
+| M3-6 | 测谎/外部干扰 | 断连/超时检测 ≤ 1 帧，`LIE_DETECT` 召回 100%，暂停动作 0 残留按键 | 拔线 ≥ 20 次 |
+| M3-7 | 失焦让权 | 失焦到全释放 ≤ 2 帧；恢复需显式确认（自动恢复次数 = 0） | 50 次切窗 |
+| M3-8 | 黑匣子完整性 | 60 s 滚动窗口内掉帧 = 0；任意一段可 100% 重建 `WorldSnapshot` 序列 | 10 段抽查 |
+| M3-9 | 物理缩放规则裁决 | 见 §5.1；不通过则改实现，规则与文档同改 | 实测 |
+
+### 5.1 物理缩放假设的实测裁决（M3 必做，否则 M5 A/B 不可信）
+
+被测假设（来自 `config/physics_resolver.py`）：
+
+1. `speed_pct` 线性缩放 `max_speed` 与 `climb_speed`（同一斜率）；
+2. `jump_pct` 线性缩放 `jump_speed`；
+3. `gravity`、`drag_accel`、`push_accel`、`obs_lag` 不随 UI 百分比变化。
+
+测试方法（每档 ≥ 30 次，档位 100/110/120/140/150/200%）：
+
+- 平地水平位移测 `max_speed`（用 60Hz 帧差分取稳态平台段）；
+- 爬梯稳定段测 `climb_speed`；
+- 单跳顶点高度 `h = v²/(2g)` 反解 `jump_speed`，并用上升段时间 `t_up = v/g` 交叉验证 `gravity`；
+- 判定：线性拟合 `R² ≥ 0.98` 且 6 档预测误差 ≤ 3%；`gravity` 各档极差 ≤ 2%。
+
+裁决：任一不成立 ⇒ 属**核心架构缺陷**，退回修正 `physics_resolver.py` 与本文 §1.4 M0-4；测试同步更新。
+
+---
+
+## 6. M4 记忆与巩固（memory + consolidator 候选流水线）
+
+| ID | 指标 | 阈值 | 方法 |
+|----|------|------|------|
+| M4-1 | `replay_v2` schema 合法率 | 100%（缺失 `physics_signature`/`geom_key`/`dirty` 即非法） | 全量校验脚本 |
+| M4-2 | 样本门槛生效 | `BUCKET_MIN_SAMPLES=3` 以下桶下发参数次数 = 0 | 代码审计 + 运行日志断言 |
+| M4-3 | 指纹隔离 | 换移速/跳跃后，旧指纹桶参与决策次数 = 0 | 运行日志断言（桶键前缀比对） |
+| M4-4 | 人工确认 | 未经确认入库条数 = 0（有确认记录才允许写长期库） | 入库流水审计 |
+| M4-5 | 脏样本拦截 | `dirty=True` 样本进入候选池条数 = 0 | 候选池重算比对 |
+| M4-6 | EMA 更新一致 | 桶内参数在线更新结果与离线重算 diff = 0（`BUCKET_EMA_ALPHA=0.3`） | 双算比对 |
+
+---
+
+## 7. M5 产品化 + 离线巩固器 A/B 口径（核心章节）
+
+### 7.1 产品化指标
+
+| ID | 指标 | 阈值 | 方法 |
+|----|------|------|------|
+| M5-1 | 开箱即用 | 全新 Windows 机器（无 Python 环境）从安装到首次启动 ≤ 10 分钟，命令行操作次数 = 0 | 3 名非技术用户实测观察 |
+| M5-2 | Dashboard 租约让权 | UI 心跳丢失 2.5 s（`DASHBOARD_LEASE_GRACE_SEC`）内让权，20/20 | 杀进程实测 |
+| M5-3 | 参数热更新原子性 | 100 次热更新全部落在“站稳边界”，动作中断次数 = 0 | 日志断言 |
+| M5-4 | Overlay 零开销 | 关闭时引擎打包耗时增量 < 0.05 ms；B 档绘制 ≤ 4 ms | A/B 交替各 10 分钟 |
+| M5-5 | 崩溃可诊断 | 任何异常退出都产出黑匣子 + `FailCode`，无“静默死亡” | 故障注入 20 次 |
+
+### 7.2 离线巩固器 A/B：`physics_only` vs `with_priors`
+
+**目的**：用数据回答“跨图/跨 session 的先验（`global_prior` + `skill_lib_residual`）到底比纯物理底座更好吗”，而不是“加了先验应该更好”。
+
+**组别定义**
+
+| 组 | 参数来源 | 说明 |
+|----|----------|------|
+| A：`physics_only` | 仅 `physics_base`（`ResolvedPhysics` 缩放后的物理底座） | 等价于把桶经验全部清空，纯物理外推 |
+| B：`with_priors` | `physics_base` + 桶先验（`global_prior` → `skill_lib_residual` 残差叠加） | 即 M4 产出的候选参数 |
+
+A/B 必须**对同一批输入双跑**：同 replay 片段、同 `rng_seed`、同 `SkillKeySpec`、同 `dash` 配置。**禁止**用“不同时间段的数据”分别代表 A 和 B（时间混杂，结论无效）。
+
+**样本筛选（硬性，缺一不可；逐条落审计日志）**
+
+1. `ReplayRecord.dirty == False`（`dirty_reasons` 必须为空）；
+2. `ReplayRecord.external_interference == False`，且该样本及其前后 2 s 窗口内不含 `SERIAL_DISCONNECT` / `USER_YIELDED` / `LIE_DETECT` / `SENSOR_LOST` / `MAP_CHANGED`；
+3. **非主动休息**：`rest_state == RestState.ACTIVE`（排除 `REST_PENDING` / `RESTING` / `RECOVERING`），且 `energy ≥ 0.30`；
+4. 该样本所属边在 `EdgeBook` 中存在且非 `teleport`（`teleport_dist` 未标定，不得混入）；
+5. 样本必须来自**与先验来源不同 session**（防自证；session 级切分，禁止按帧切分）。
+
+**分桶口径**
+
+- 统计单位是桶：`{physics_signature}|{geom_key}`（与 `memory.geom_bucket.make_bucket_key` 一致，可无损拆回两段）。
+- **不跨桶合并**：不同 `physics_signature` 的样本永不混算（换移速即换桶）。
+- 入统门槛：单桶 `n ≥ 30`（`BUCKET_MIN_SAMPLES=3` 只管下发，A/B 统计要更高门槛）；纳入统计的桶数 ≥ 10 且覆盖 ≥ 3 张图。
+
+**指标**
+
+| 类型 | 指标 | 定义 |
+|------|------|------|
+| 主指标 | 边执行成功率 | 落点在 `EdgeSpec.landing_range` 内且未超时 = 成功；同时报原始成功率与 `beta_smooth_rate` 平滑值 |
+| 次指标 | 落点误差 p95 | `|实际落点 - takeoff_window 理想落点|` |
+| 次指标 | 超时率 | `SkillExitReason.TIMEOUT` 占比 |
+| 次指标 | 平均执行耗时 | `finished_at - issued_at` p50 |
+
+**统计与判定**
+
+1. 配对检验：同桶内 A/B 逐样本配对 ⇒ 成功率用 McNemar，连续量用 Wilcoxon signed-rank。
+2. 效应量：`Δ = 成功率(B) - 成功率(A)`，bootstrap（按桶聚类，1000 次）给 95% CI。
+3. 通过条件（全部满足）：
+   - 全局 `Δ ≥ +3.0 pp` 且 CI 下界 > 0；
+   - 合格桶中 `Δ < -3.0 pp` 的“显著变差桶”占比 ≤ 20%；
+   - 纳入统计的样本覆盖该批合格样本 ≥ 80%（避免“只挑好桶”）；
+   - L2 回放对 B 组同样 0 分叉。
+4. 拒绝条件（任一满足即结论“不采用 B”）：全局 Δ 的 CI 跨 0；或显著变差桶占比 > 20%；或样本量不达标（此时结论只能写“数据不足”）。
+5. 逐桶回退：即使全局通过，若某桶 `Δ < -3.0 pp` 且 `p < 0.05`，该桶保留 `physics_only`，在 `ab_report.json` 中标记 `verdict=per_bucket_reject`。
+
+**输出物 `ab_report.json`（每次 A/B 必产出，供人工确认）**
+
+```json
+{
+  "generated_at": "单调秒时间戳",
+  "corpus": {"sessions": 0, "samples_total": 0, "samples_eligible": 0, "filter_version": "m5-ab-v1"},
+  "buckets": [
+    {
+      "bucket_key": "<physics_signature>|<geom_key>",
+      "n": 0,
+      "success_a": 0.0,
+      "success_b": 0.0,
+      "beta_a": 0.0,
+      "beta_b": 0.0,
+      "delta_pp": 0.0,
+      "ci_lo_pp": 0.0,
+      "ci_hi_pp": 0.0,
+      "p_value": 0.0,
+      "verdict": "accept | reject | insufficient"
+    }
+  ],
+  "global": {"delta_pp": 0.0, "ci_lo_pp": 0.0, "ci_hi_pp": 0.0, "negative_bucket_ratio": 0.0},
+  "decision": "adopt_priors | keep_physics_only | insufficient_data"
+}
+```
+
+**报告纪律**：A/B 结论必须同时写清 `n`、桶数、session 数、地图清单、移速/跳跃%、筛选后丢弃的样本数与丢弃原因分布。只报成功率不报丢弃原因 = 不合格报告。
+
+---
+
+## 8. 异常边界排雷矩阵（每个里程碑都要回归一遍）
+
+| 场景 | 期望行为 | 关联 FailCode | 测试层 |
+|------|----------|---------------|--------|
+| 脱图（角色飞出可行走区域） | 立即停键 + 重定位，不盲目继续走 | `BOUNDS_REJECTED` / `STUCK` | L2 + L3 |
+| 断线/游戏崩溃 | 全键释放，进入安全暂停 | `SERIAL_DISCONNECT` / `SENSOR_LOST` | L3 |
+| 窗口失焦 / 用户抢键 | 让权暂停，恢复需确认 | `INPUT_UNFOCUSED` / `USER_YIELDED` | L3 |
+| 黑屏 / 遮挡 | 不基于黑帧决策 | `SENSOR_LOST` | L1 + L3 |
+| 掉帧（> 33 ms） | 单槽只留最新帧，不排队 | —（脏标记） | L2 |
+| 换图 | 重烘焙路书、换桶 | `MAP_CHANGED` | L2 |
+| 换移速/跳跃% | `physics_signature` 变、旧桶不参与 | —（指纹隔离） | L1 + L4 |
+| 卡墙 / 单向平台误判 | 3 s 内自恢复 | `STUCK` | L3 |
+| 绳索顶部/底部判定 | 不越界、不空跳 | `STUCK` | L3 |
+| 蓄力技能被外部打断 | 主动释放，不留按住键 | `LIE_DETECT` | L3 |
+| 满血怪群 + 低 MP | 不使用超预算技能 | —（`SkillExitReason.LOW_MP`） | L2 |
+
+---
+
+## 9. 缺陷上报模板（退回核心架构时必须带齐）
+
+```
+【严重度】阻断 / 严重 / 一般
+【模块】core / skills / decision / perception / world_model / hardware_shell …
+【现象】一句话结论（发生了什么，影响多大）
+【复现步骤】1. … 2. … 3. …
+【证据】pytest 用例名 / replay 文件路径 / 黑匣子路径 / 关键日志行（含时间戳）
+【样本量】n = …，失败率 = …
+【已排除】我验证过哪些假设不成立
+【建议修复点】文件:行号（若已定位）
+```
+
+> 测试侧只提交上述模板，不动业务代码；修复后由测试侧复跑对应用例 + L2 回归，回归全绿才算关闭。
+
+---
+
+## 10. 变更记录
+
+| 日期 | 版本 | 变更 | 触发 |
+|------|------|------|------|
+| 2026-12-31 | v1.0 | 建立 M1~M5 量化验收口径；M5 A/B 口径定稿（`physics_only` vs `with_priors`）；M0 基线 173 passed 落档 | M0 验收（commit `9edffc9`） |
+
+维护规则：任何阈值调整必须写进本表并说明“为什么原阈值不成立 + 新阈值的实测依据”。

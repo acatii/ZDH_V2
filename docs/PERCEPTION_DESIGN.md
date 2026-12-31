@@ -28,7 +28,7 @@
 单位与坐标统一约定（**建议写入 `core/contracts.py` 的模块级注释**）：
 
 - **时间戳**：单调时钟**秒（float）**，与 `core/contracts.py` 的 `FramePacket.captured_at: float`、`MobEntity.detected_at: float` 一致；字段名用 `*_at`。禁止墙上时钟（`time.time()`）参与任何逻辑判断。
-- **时长**：一律毫秒 float，字段名带 `_ms`（如 `WorldSnapshot.mobs_age_ms: float`）。**时间戳与时长不得混用同名单位**。
+- **时长**：一律毫秒 float，字段名带 `_ms`（如 `WorldSnapshot.mobs_age_ms: float | None`，`None` = 感知本轮从未产出）。**时间戳与时长不得混用同名单位**。
 - **时钟源现状（须统一）**：仓库当前存在三种表示——contracts 的 float 秒、`capture.Frame.ts_qpc` 的 int tick、UI `Notice.ts_mono_ns` 的 int 纳秒。本模块内部**只认 QPC tick**（与采集同源），在快照边界统一换算为 float 秒；统一方案见 §8.0 表决项 T1。
 - 坐标：客户区像素（`Frame.client_rect` 内的物理像素），**浮点**，原点客户区左上角，bbox 采用 `(x1, y1, x2, y2)` 且 `x1 < x2, y1 < y2`。
 - 比例：`0.0 ~ 1.0` 浮点；未知一律 `None`，**禁止用 `0.0` 表达未知**（血量为 0 与读不到是两件事，见 §5.1）。
@@ -418,26 +418,26 @@ mobs_produce_lag_ms  = (mobs.produced_at - mobs.source_captured_at) * 1000 # 推
 fast_age_ms          = (now - snapshot.captured_at) * 1000                 # 快线字段年龄
 ```
 
-- `mobs_age_ms` 与 `WorldSnapshot.mobs_age_ms` **同名同义**（float 毫秒），由消费者在读取时用 `now` 计算（快照提供 `mobs_captured_at` + 辅助方法 `snapshot.mobs_age_ms(now)`）；快照一旦生成，年龄就随时间增长，不能固化在值里。
+- `mobs_age_ms` 与 `WorldSnapshot.mobs_age_ms` **同名同义**（float 毫秒），由消费者在读取时用 `now` 计算（快照提供 `mobs.source_captured_at` 与辅助方法 `snapshot.mobs_age_ms(now)`）；快照一旦生成，年龄就随时间增长，不能固化在值里。
 - 语义：年龄 = "这个结论所依据的画面有多旧"，**不是**"检测跑了多久"。
-- 现状提醒：`WorldSnapshot.mobs_age_ms: float = 0.0` 的默认值**会撒谎**（未检测时看起来像"刚刚检测到"），建议改为 `float | None = None`（§8.3 表决项 T3）。
+- 已采纳（`docs/ARCHITECTURE_V2.md` §14）：`WorldSnapshot.mobs_age_ms: float | None = None`，`None` = 感知本轮没有产出。默认值不得用 `0.0` 撒谎（否则未检测时看起来像"刚刚检测到"）。
 
 默认阈值（可配，写在标定 `thresholds` 里）：
 
 | 量 | 阈值 | 超阈值后的行为 |
 | --- | --- | --- |
-| `fast_hp_age_ms` | 150ms | HP/MP/名字标签 → `None` + `STALE` |
+| `fast_age_ms` | 150ms | HP/MP/名字标签 → `None` + `STALE` |
 | `mobs_age_ms`（用于**攻击/靠近**类决策） | 250ms | `mobs` 视为不可用于精确打击，`core` 应停止攻击或退化为"方向性"动作 |
 | `mobs_age_ms`（用于**粗定位/记忆**） | 800ms | 超过则 `mobs` 整体 `None` |
 | `buff_age_ms` | 300ms | Buff 状态 → `None`（不保留 `ABSENT`） |
-| `cam_age_ms` | 200ms | `cam` → `None`；`world_x/world_y` 一并置 `None` |
-| 采集卡死 | 500ms | 置 `AnomalyFlags.CAPTURE_STALLED` |
+| `cam_age_ms` | 200ms | `cam` → `None`；`MobEntity.x/y` 一并置 `None` |
+| 采集卡死 | 500ms | 置 `AnomalyFlags` 的 `CAPTURE_STALLED` 位，并上报 `FailCode.SENSOR_LOST` |
 
 > 阈值的初值来自"60Hz 下 9 帧 / 15Hz 下 4 帧"的经验值，**M1 必须用实测 p99 延迟重新标定**，并在文档 §11 记录。
 
 ### 5.4 降级状态机
 
-`DegradedState{level: 0..3, reasons: tuple, since_ms}`：
+`DegradedState{level: 0..3, reasons: tuple, since: float}`（`since` 为进入该等级的单调秒）：
 
 - `L0`：全功能（快线 60Hz + 慢线 15Hz）
 - `L1`：慢线降频到 10Hz、Buff 隔帧检测
@@ -456,7 +456,7 @@ fast_age_ms          = (now - snapshot.captured_at) * 1000                 # 快
 | --- | --- | --- |
 | CPU | 4 核 8 线程（i5-1135G7 / R5 5500U 级） | 单核性能是 Python 侧主要瓶颈 |
 | GPU | Intel Iris Xe 80EU / AMD Vega 7（**无独显**） | 可用 OpenVINO / DirectML |
-| 内存 | 16GB 双通道 | 环形缓冲 + 模型常驻 < 300MB |
+| 内存 | 16GB 双通道 | 池化采集帧 + 模型常驻 < 300MB |
 | OS | Win10 21H2+ | DirectML 需 DX12 |
 | 游戏窗口 | 窗口化 1280×720（默认）/ 1600×900 | 全屏独占采集受限，见 §12 风险 |
 | 目标 | 快线 60Hz、慢线 15Hz、CPU ≤ 35% 单核当量、游戏帧率损失 ≤ 5% | |
@@ -488,7 +488,7 @@ fast_age_ms          = (now - snapshot.captured_at) * 1000                 # 快
 | 跟踪（≤64 目标，贪心 IoU） | 0.5ms | 0.5ms |
 | **合计** | **≈ 20~26ms** | **≈ 12~17ms** |
 
-结论：**CPU-only 也能满足 15Hz**（占用槽位 30~40%），iGPU 后端留出的余量可用于 20Hz 或更大输入尺寸。采集（DXGI Desktop Duplication / BitBlt）约 3~8ms，由 capture 模块承担，不计入本预算。
+结论：**CPU-only 也能满足 15Hz**（占用槽位 30~40%），iGPU 后端留出的余量可用于 20Hz 或更大输入尺寸。采集开销（DXGI 复制 + 裁剪约 1~3ms，1080p，见 CAPTURE §1.4）由 capture 模块承担，不计入本预算；`Frame.capture_ms` 可用于对齐两侧统计。
 
 ### 6.3 推理加速选型
 
@@ -527,7 +527,7 @@ fast_age_ms          = (now - snapshot.captured_at) * 1000                 # 快
 - ORT `SessionOptions`：`graph_optimization_level=ORT_ENABLE_ALL`、`execution_mode=SEQUENTIAL`；Windows 下 `enable_mem_pattern=True`，输入输出张量**预分配并复用**（不要每帧 `np.zeros`）。
 - 首帧编译/预热：启动时用 3 次 dummy 推理预热（OpenVINO/DirectML 首次编译可能 1~3s），预热在后台线程完成，期间慢线输出 `None` + `reason=WARMING_UP`（新增 reason）。
 - GIL：`cv2` 与 `numpy` 大数组运算会释放 GIL，但**不要**在慢线里写 Python 循环处理 8400 个候选框（用 numpy 布尔索引 + `cv2.dnn.NMSBoxes`）。
-- 内存：环形缓冲 3 × 1280×720×3 ≈ 8MB，模型 + 工作区 < 300MB，整体 RSS 目标 < 600MB。
+- 内存：池化帧 3 × 1280×720×4（BGRA8）≈ 11MB（capture 侧池 2~3 张），模型 + 工作区 < 300MB，整体 RSS 目标 < 600MB。
 - 电源策略：笔记本插电/电池可能触发降频，性能统计必须记录 `power_source`，否则"集显笔记本实测"不可比。
 
 ### 6.5 降级阶梯（对应 §5.4）
@@ -549,6 +549,7 @@ fast_age_ms          = (now - snapshot.captured_at) * 1000                 # 快
 - `profile_id` 生成规则：`<os>_<client_w>x<client_h>_<dpi%>_<ui_skin>`，如 `win10_1280x720_100pct_default`。
 - 配置文件带 `hash`（规范化 JSON 的 sha256），`replay_v2` 必须把该 hash 写入回放元数据，保证"同一帧 + 同一配置 = 同一结果"。
 - 加载器（`perception/calib/loader.py`，M1 实现）负责：schema 校验 → 归一化为内部 dataclass（**运行时不再出现 dict 访问**）→ 交叉校验（ROI 是否越界、HSV 区间合法性 `h_min ≤ h_max`、slot 数量与 ROI 宽度自洽）。
+- 注意：标定的 `schema_version`（字符串，如 `perception.calib/1`）与 `core.contracts.SCHEMA_VERSION`（整数契约版本）是**两套独立版本**，不得互相替代或混用。
 - 所有"默认值"只存在于 schema 的 `default` 文档中，**运行时不允许隐式 fallback**：缺字段即报错（宁可启动失败，也不要静默用错阈值）。
 
 ### 7.2 完整示例
@@ -694,7 +695,7 @@ models/mob_yolo11n_int8.onnx
 | --- | --- | --- | --- |
 | `FramePacket` | `frame_seq, captured_at(float), width, height, is_black, window_focused, source_name` | 像素访问通道（`buf`）、`stride`/`fmt`、`client_rect`、`dpi_scale`、`generation`、`content_seq`、`stale` | 无 `buf` 无法零拷贝取 ROI；无 `client_rect`/`dpi_scale` 标定必然错位；无 `generation` 无法在重建后作废缓存 |
 | `MobEntity` | `mob_id, x, y, platform_id, cls, conf, detected_at` | 屏幕 `bbox`/`anchor`、`source_frame_seq`、`track_id`、`world_ok`、`is_boss`；`x/y` 非 Optional | `cam` 不可信时无法合规填 `x/y`（会违反"不猜值"）；无 `bbox` 则 UI 无法画框、decision 无法判"贴脸/远端" |
-| `WorldSnapshot` | `mobs: tuple = ()`、`mobs_age_ms: float = 0.0`、`hp_ratio/mp_ratio: float \| None`、`world: WorldState` | `mobs` 的"空 vs 未知"标志、`mobs_age_ms` 的 None 语义、`buffs`、异常位图、感知健康度 | 默认 `()` + `0.0` **会静默撒谎**：从未检测时也像"刚看过、没有怪" |
+| `WorldSnapshot` | `mobs: tuple = ()`、`mobs_age_ms: float \| None = None`（已采纳）、`hp_ratio/mp_ratio: float \| None`、`world: WorldState` | `mobs` 的"空 vs 未知"标志、`buffs`、异常位图、感知健康度 | `mobs` 默认 `()` 仍会静默撒谎（从未检测时也像"刚看过、没有怪"）；`mobs_age_ms` 的 `None` 语义已修正 |
 | `WorldState` | `cam_x, cam_y, loc_source, confidence, ...` | 基本够用 | perception 只提供 cam 候选与 `source`，最终由 world_model 填 `WorldState` |
 
 **表决项（建议 M1 骨架冻结前一次性定稿）**
@@ -703,7 +704,7 @@ models/mob_yolo11n_int8.onnx
 | --- | --- | --- |
 | T1 | 时钟不统一：contracts 用 float 秒、`capture.Frame` 用 `ts_qpc`、UI `Notice` 用 `ts_mono_ns` | 以 QPC 为唯一源；contracts 提供 `qpc_to_sec()` 换算函数，感知快照边界统一为 float 秒 |
 | T2 | `FramePacket` 是否需要像素通道 | **像素本体不进 contracts**（contracts 只 import 标准库、不引 numpy）。感知消费 `capture.Frame`（带 `buf: memoryview`）做像素运算，`FramePacket` 只做元数据/日志/回放索引；若裁定由 `FramePacket` 承担，则只允许 `memoryview` 类型 |
-| T3 | `mobs_age_ms` 默认 `0.0` | 改 `float \| None = None`；`None` = 从未产出 |
+| T3 | `mobs_age_ms` 默认值 | **已采纳**（`ARCHITECTURE_V2.md` §14）：`float \| None = None`，`None` = 从未产出 |
 | T4 | `mobs` 空集与未知 | 新增 `mobs_valid: bool = False`（`False` 时 core 不得据此判断"清图完成"） |
 | T5 | `MobEntity.x/y` 可空性 | 优先 `x/y: float \| None`；若不愿改类型，则新增 `world_ok: bool`，且 `world_ok=False` 时 `core` **禁止读取** `x/y` |
 | T6 | 反向反馈通道 | 新增 `PerceptionHints{moving_command: bool, last_move_at: float, expected_map_id: str \| None}`（core → perception，只读），用于 §3.6 卡地形判定；不复用 `WorldSnapshot` 反读（会造成循环依赖） |
@@ -776,9 +777,9 @@ class MobEntity:
 ```python
 @dataclass(frozen=True, slots=True)
 class WorldSnapshot:
-    # ---- 现有（建议改 2 处默认值/新增 1 个标志） ----
+    # ---- 现有（mobs_age_ms 已按 §14 改为 None；mobs_valid 仍待裁定） ----
     mobs: tuple[MobEntity, ...] = ()
-    mobs_age_ms: float | None = None      # 【建议】原 0.0 → None
+    mobs_age_ms: float | None = None      # 【已采纳】None = 感知本轮从未产出
     mobs_valid: bool = False              # 【建议新增】空集 ≠ 未知
     hp_ratio: float | None = None         # 已正确；注释需写明 None ≠ 0.0
     mp_ratio: float | None = None
@@ -953,15 +954,16 @@ class PerceptionSnapshot:       # perception 唯一交付物（world_model 消�
 1. **确定性要求**：给定（录制的原始帧序列 + `calib` hash + 模型 hash + 起始单调时钟），离线回放必须逐帧产出与实时一致的 `PerceptionSnapshot`。因此：
    - 所有限频节流（哨兵 2Hz、地形 30Hz、降级判定）必须基于**帧序号与时间戳的确定性规则**，不能依赖 `wall clock` 抖动；
    - 禁止 `random`（跟踪/多候选打破平局时用"按面积/按 x 排序"等确定性规则）。
-2. **回放时钟**：注入 `Clock` 接口（实时=`perf_counter`，回放=录制时间戳），perception 内部不直接调用 `time`。
+2. **回放时钟**：注入 `Clock` 接口（实时 = QPC，回放 = 录制的 `ts_qpc` 序列），perception 内部不直接调用 `time`。
 3. **追踪产物**（供 `consolidator` 做数据清洗与回归）：可选导出 `perception_trace.jsonl`，每帧一行：
 
 ```json
-{"seq": 10231, "captured_at_ms": 982310, "hp": 0.87, "mp": 0.42,
+{"seq": 10231, "captured_at": 982.310, "hp": 0.87, "mp": 0.42,
  "cam": {"x": 312.4, "y": 88.0, "conf": 0.81, "source": "minimap"},
  "mobs": [{"cls": "snail", "conf": 0.74, "bbox": [612, 421, 658, 470], "track_id": 3}],
  "buffs": [{"index": 0, "icon_id": "haste", "state": "PRESENT"}],
- "anomalies": 0, "reasons": {}, "degraded": 0, "timing": {"fast_ms": 3.9, "slow_ms": 21.4}}
+ "anomalies": 0, "reasons": {}, "degraded": 0,
+ "timing": {"fast_ms": 3.9, "slow_ms": 21.4, "mobs_age_ms": 47.0}}
 ```
 
 4. **配置演进**：`schema_version` 升版时必须提供迁移脚本；`replay_v2` 遇到未知版本直接失败（不静默降级）。
@@ -1032,13 +1034,13 @@ class PerceptionSnapshot:       # perception 唯一交付物（world_model 消�
 | 7 | 外挂/反作弊风险（测谎弹窗） | 账号安全 | 哨兵必须能可靠发现测谎弹窗并交由 `core` 处置（本模块只报告） |
 | 8 | 模型泛化（新地图/新怪物） | 漏检 | 类别化"未知怪"策略：高置信未知目标仍上报 `cls_name="unknown"`，供 `core` 保守处理 |
 | 9 | GIL 与线程抢占 | 延迟毛刺 | 关键的 cv2/ORT 线程数显式配置；慢线丢帧不排队 |
-| 10 | 撕裂帧 | 偶发错识别 | `buffer_id+version` 校验 + 3 槽环形；失败即 `FRAME_TORN` |
+| 10 | 复用帧被当成新画面 | 静止误判/缓存脏 | 用 `content_seq` + `stale` 判定；`generation` 变化立即清缓存（§2.2 规则 3/4） |
 
 开放问题（需评审给出结论）：
 
 1. `core.step()` 的 tick 频率最终是 60Hz 还是跟随游戏帧？若锁定 60Hz 而游戏 30fps，快线需做帧去重（本设计已含）。
 2. 是否需要"玩家自身血条数字 OCR"（当前只做比例）？若需要，建议单独作为 M4 能力，不塞进快线。
-3. `capture` 是否承诺提供单调时钟与 `client_rect`（§8.1 诉求）。
+3. `capture` 是否确认 `captured_at`（`ts_qpc`）为单调源，并承诺提供 `client_rect` / `generation`（§8.1 诉求）。
 4. `assets/terrain` 的解包数据由谁负责产出与版权合规确认。
 5. 诊断数据是否允许落盘（隐私：可能含角色名/聊天）→ 建议默认只存结构化数值，不存画面。
 
@@ -1052,10 +1054,9 @@ class PerceptionSnapshot:       # perception 唯一交付物（world_model 消�
 src/perception/
   __init__.py
   hub.py            # PerceptionHub：生命周期、快线编排、快照组装
-  frame.py          # 帧视图 / ROI 切片 / 预分配 scratch 工具
-  latest_slot.py    # 容量 1 槽（双缓冲 + 版本）
-  clock.py          # 可注入时钟（实时 / 回放）
-  diagnostics.py    # 计时直方图、降级状态机、reason 统计
+  frame.py          # Frame.buf → numpy 视图 / ROI 切片 / 预分配 scratch（含 stride 处理）
+  clock.py          # 可注入时钟（实时 QPC / 回放录制的 ts_qpc）
+  diagnostics.py    # 计时直方图、降级状态机、Reason 统计、FailCode 上报
   fast/
     hpmp.py         # 血蓝条
     minimap.py      # 白框 / 黄点 / 滚动掩膜 / 配准
@@ -1063,7 +1064,7 @@ src/perception/
     terrain.py      # 静态地形配准
     sentinel.py     # 异常哨兵
   slow/
-    worker.py       # 慢线线程与节流
+    worker.py       # 慢线线程与节流（写 core/slots.LatestSlot[MobView]）
     detector.py     # YOLO 封装 + 跟踪
     backend.py      # InferBackend（ort-cpu / openvino / dml）
     ui_mask.py      # UI 掩膜生成与剔除
@@ -1075,26 +1076,32 @@ tests/
   perception/       # 单元测试 + 固定样本回归（golden snapshots）
 ```
 
-### 13.2 快线单帧伪代码（时间为估算，用于说明执行顺序）
+> 说明：容量 1 槽**不再自建**，直接使用 [slots.py](../core/slots.py) 的 `LatestSlot`。
+
+### 13.2 快线单帧伪代码（说明执行顺序与拷贝边界）
 
 ```python
-# 由 core.step() 调用，now_ms 由外部传入，保证与决策同一时间基准
-def tick(self, now_ms: int) -> PerceptionSnapshot:
-    fp = self.capture.latest()                    # 零拷贝视图，无等待
-    if fp is None:
-        return self._snapshot_none(now_ms, Reason.NO_FRAME)
-    if self._is_torn(fp):                          # version 校验
-        return self._snapshot_none(now_ms, Reason.FRAME_TORN)
+# 由 core.step() 调用；now 为外部传入的同源单调时钟（float 秒）
+def tick(self, now: float) -> PerceptionSnapshot:
+    frame = self.capture_slot.get()                  # 容量 1 单槽，无等待
+    if frame is None:
+        return self._snapshot_none(now, Reason.NO_FRAME)
+    if frame.generation != self._gen:                # 后端重建/DPI 变化 → 清缓存
+        self._invalidate_all()
+        self._gen = frame.generation
+    if frame.stale and frame.frame_seq == self._last_seq:   # 复用帧：复用结论，age 如实增长
+        return self._snapshot_from_cache(now, frame)
+    self._last_seq = frame.frame_seq
 
-    view = fp.as_view()                            # 0 拷贝
-    hp = self._hpmp.read(view, self.calib.roi.hp_bar)      # 单 ROI 拷贝
+    view = to_ndarray(frame.buf, frame.width, frame.height, frame.stride)  # 0 拷贝视图
+    hp = self._hpmp.read(view, self.calib.roi.hp_bar)        # 仅拷贝该 ROI（丢 A 通道）
     mp = self._hpmp.read(view, self.calib.roi.mp_bar)
-    mm = self._minimap.read(view, self.calib.roi.minimap)  # 内部含配准与差分
+    mm = self._minimap.read(view, self.calib.roi.minimap)    # 内部含差分与相位相关
     tag = self._nametag.read(view, self.calib.roi.name_tag)
-    cam = self._resolve_camera(mm, tag, now_ms)             # 小地图优先，地形兜底（30Hz）
-    anomalies = self._sentinel.poll(view, fp, now_ms)       # 2Hz 节流（按 seq 确定性）
-    mobs_view = self._slow_slot.get()                        # O(1)，可能为 None
-    return self._assemble(now_ms, fp, hp, mp, mm, tag, cam, anomalies, mobs_view)
+    cam = self._resolve_camera(mm, tag, now)                 # 小地图优先，地形兜底（30Hz）
+    anomalies = self._sentinel.poll(frame, now)              # 2Hz 节流（按 frame_seq 确定性）
+    mob_view = self._slow_slot.get()                         # O(1)，可能为 None
+    return self._assemble(now, frame, hp, mp, mm, tag, cam, anomalies, mob_view)
 ```
 
 ### 13.3 变化记录
@@ -1102,3 +1109,4 @@ def tick(self, now_ms: int) -> PerceptionSnapshot:
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
 | v0.1 | 2026-12-31 | M0 初版：快慢线拆解台、失效语义与新鲜度、算力预算与加速选型、标定格式、契约补充建议、参考清单、里程碑指标 |
+| v0.2 | 2026-12-31 | 按仓库实际代码对齐：时间戳改为单调 float 秒（`Frame.ts_qpc` 同源）、帧格式 BGRA8 + stride、复用 `core/slots.LatestSlot`、区分 `stale` 复用帧与卡死、第 8 章重写为基于 `contracts.py` v1 的差异核对（T1~T8 表决项）、并用 `core/failcodes.FailCode` 作为对外报障词汇表 |
