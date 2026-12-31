@@ -474,7 +474,10 @@ class ShellCommand:
     - ``hold_exempt_keys`` 必须 ⊆ ``charge_keys``：Longest-Hold 豁免只允许挂在 charge 语义上，
       否则任何上层都能把任意键标成“豁免”从而绕过看门狗（这是最危险的越权路径）；
     - ``pulses`` 的键不得与 ``desired_holds`` 重叠：同一键“既持续按住又定时脉冲”没有可判定语义，
-      安全壳无法解释，构造期直接拒绝。
+      安全壳无法解释，构造期直接拒绝；
+    - ``release_all=True`` 时必须全空（L2 短路：全部抬键不需要“同时按住什么”），非空即拒绝；
+    - ``hold_exempt_keys`` 非空 ⇒ ``max_hold_guard_ms > 0``：``0`` 表示**未声明 guard**，
+      而 charge 指令必须显式给非零 guard，否则“豁免只免误杀、不免硬上限”（L3）无从判定。
     """
 
     cmd_id: int
@@ -499,6 +502,22 @@ class ShellCommand:
         object.__setattr__(self, "charge_keys", charge)
         object.__setattr__(self, "hold_exempt_keys", exempt)
 
+        # L2：release_all 是最高优先级的短路分支，先于其它所有规则判定
+        if self.release_all:
+            leftovers = [
+                name
+                for name, value in (
+                    ("desired_holds", holds),
+                    ("pulses", pulses),
+                    ("charge_keys", charge),
+                    ("hold_exempt_keys", exempt),
+                )
+                if value
+            ]
+            if leftovers:
+                raise ValueError(f"release_all=True 时这些字段必须为空: {leftovers}")
+            return
+
         overlap = sorted({p.key for p in pulses} & set(holds))
         if overlap:
             raise ValueError(
@@ -514,6 +533,13 @@ class ShellCommand:
                 "hold_exempt_keys 只能豁免已声明为 charge 语义的键（豁免必须与蓄力绑定），"
                 f"非法键: {illegal}"
             )
+        if exempt and self.max_hold_guard_ms <= 0:
+            raise ValueError(
+                "hold_exempt_keys 非空时 max_hold_guard_ms 必须 > 0："
+                "0 表示未声明 guard，而 charge 指令必须显式给非零 guard（豁免只免误杀，不免硬上限）"
+            )
+        if self.max_hold_guard_ms < 0:
+            raise ValueError(f"max_hold_guard_ms 不得为负: {self.max_hold_guard_ms}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,7 +587,15 @@ class ReplayRecord:
     active_edge_id: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "dirty_reasons", tuple(self.dirty_reasons))
+        reasons = tuple(self.dirty_reasons)
+        object.__setattr__(self, "dirty_reasons", reasons)
+
+        # 脏标记与原因是同一件事的两面：不能有脏样本没原因，也不能有原因却是干净样本。
+        # 这两条一旦失守，consolidator 侧就无法判断“这条回放能不能进长期库”。
+        if self.dirty and not reasons:
+            raise ValueError("dirty=True 时 dirty_reasons 不得为空（脏样本必须可审计）")
+        if not self.dirty and reasons:
+            raise ValueError(f"dirty=False 时 dirty_reasons 必须为空，实际 {reasons!r}")
 
 
 @dataclass(frozen=True, slots=True)

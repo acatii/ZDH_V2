@@ -80,14 +80,14 @@ $ python -m pytest -q
 
 | # | 状态 | 问题（复核后表述） | 证据 | 影响面 | 建议 / 处置 |
 |---|------|--------------------|------|--------|-------------|
-| M0-1 | 🔵 开放 | 任务书提到的 `TaskItem` 契约在 `core/contracts.py` 与 `docs/ARCHITECTURE_V2.md §4` 中**仍不存在**（M0.1 未新增契约：`__all__` 仍 27 个公开名、19 份 dataclass 契约） | `EXPECTED_FIELDS` 无法登记该项；全仓 `grep TaskItem` 无命中 | 若 decision 层需要任务队列契约，属缺失；若任务书写错则无影响 | 由核心架构裁定：补契约（按 §4.1 判据决定是否升 `SCHEMA_VERSION`）或澄清任务书 |
+| M0-1 | ✅ 已关闭（取消契约，2026-12-31 拍板） | 原问题：任务书提到 `TaskItem` 契约，但 `core/contracts.py` 与 `ARCHITECTURE_V2 §4` 均无此项。**拍板结论**：正式取消 `TaskItem`，**不新增**进 `core/contracts.py`；跨模块交互统一走 `EdgeBook` + `SkillRequest`/`SkillOutcome` + `StepOutput`；M2 `decision/` 若需多步队列，先用**模块内私有结构**（不出包、不被其他模块 import） | 拍板前核对：`__all__` 27 个公开名 / 19 份 dataclass 契约，全仓 `grep TaskItem` 无命中 | 无（原“契约缺失”疑虑消除，反而少一层共享可变状态） | 关闭。守门：M2 若真出现跨模块共享队列需求，必须重新立项评审（按 `ARCHITECTURE_V2 §4.1` 判据决定是否升版），不得用私有结构夹带跨模块状态 |
 | M0-2 | 🔵 开放 | `core/failcodes.py` 仍无“未知码 → `UNKNOWN`”的强转函数，`FailCodeAggregator.record()` 收到字符串直接 `TypeError` | `test_aggregator_rejects_unknown_code_type`、`test_failcode_has_unknown_fallback_member`（M0.1 未改动该模块） | 若 M3 后存在外部来源（串口/下位机日志字符串）直接喂聚合器，会抛异常打断 60Hz 闭环 | M1 前补 `coerce_failcode(raw) -> FailCode`（未知落 `UNKNOWN` 并记 `dirty_reasons`），或明确规定“聚合器只接受枚举”并在边界层拦住 |
 | M0-3 | 🔵 开放（建议维持） | `LatestSlot` 仍无时间戳/TTL，“过期”只能靠 `invalidate()` + `version` 判断 | `test_latest_slot_read_does_not_clear`、`..._invalidate_makes_value_stale`；`core/slots.py` 自 `9edffc9` 未变 | 感知侧若需“帧年龄”判断，必须读 `FramePacket.captured_at`，槽本身不给答案 | 维持现状（槽只管搬运，年龄由字段算）；若 M1 出现“消费端忘了看新鲜度”类缺陷，再评估加 `put(value, at)` |
 | M0-4 | 🔵 开放（待实机） | 物理缩放规则仍是工程假设：`speed_pct → max_speed/climb_speed`、`jump_pct → jump_speed`，`gravity/drag_accel/push_accel` 不随 UI 变化（`config/physics_resolver.py` 自 `9edffc9` 未变） | `test_legal_percent_scales_only_documented_keys` 只锁定“当前实现如此”，不能证明“游戏真的如此” | 假设错误 ⇒ 所有路书 `takeoff_window`/`landing_range` 与桶内参数整体失真 | M3 用实机实测裁决（方法见 §5.1）；校验不通过则改缩放规则并同步本文与测试 |
 | M0-5 | 🔵 开放 | `ReplayRecord.__post_init__` 仍只做 tuple 冻结：`dirty=True` 但 `dirty_reasons=()` 仍能构造成立（M0.1 未处理） | `test_replay_record_dirty_has_no_default` 只验证 `dirty` 无默认值 | M4/M5 依赖 `dirty_reasons` 做样本审计与丢弃原因分布，缺失原因会变成“不知道为什么脏” | `__post_init__` 增加断言：`dirty=True ⇒ dirty_reasons 非空`、`dirty=False ⇒ 为空`；按 §4.1「仅加校验不改字段 ⇒ 不升版」处理 |
 | M0-6 | ✅ 已关闭 | 原问题：`ShellCommand` 未强制 `hold_exempt_keys ⊆ desired_holds`，也未与 `charge` 语义绑定 | 修复：`6d270a6` 新增 `charge_keys` 并强制 `hold_exempt_keys ⊆ charge_keys ⊆ desired_holds`；`4adaa20` 追加 `pulses` 与 `desired_holds` 互斥。回归用例：`test_shell_command_rejects_exemption_without_charge_semantics` / `_rejects_charge_key_that_is_not_held` / `_rejects_exempt_key_outside_charge_keys` / `_accepts_bound_charge_exemption` / `_rejects_pulse_overlapping_held_key` / `_allows_pulse_on_key_not_held` | 原安全风险（免绕过 400ms 看门狗）已消除 | 关闭。遗留口径：M3 需审计“唯一构造点”，运行期出现任何 `try/except ValueError` 吞掉拒绝即视为新缺陷（见 §5 M3-10） |
 
-> 说明：M0-1~M0-5 均不构成 M0 退出阻断（当前无调用方），但必须在 M1 设计评审前裁定，否则会以“边界层语义不明”的形态进入运行期。M0-6 已由 `6d270a6` 关闭、`4adaa20` 加固。
+> 说明：M0-2~M0-5 仍开放，且均不构成 M0 退出阻断（当前无调用方），但必须在 M1 设计评审前裁定，否则会以“边界层语义不明”的形态进入运行期。M0-1 已由 2026-12-31 拍板关闭（正式取消 `TaskItem`）；M0-6 已由 `6d270a6` 关闭、`4adaa20` 加固。
 
 ---
 
@@ -121,6 +121,17 @@ $ python -m pytest -q
 
 退出判据：M1-1~M1-11 全达标，且 L2 回放 0 分叉。
 
+### 3.1 M1 契约优先级规则（审查员 L2/L3 裁定，2026-12-31）
+
+两条都是**安全语义**，必须在 M1 就锁死：M1 只做契约层/离线可判定性验收，实机时序验收落在 M3（M3-1/M3-2/M3-3）。理由很简单——时序指标没有语义前提就是空谈，M3 测「抬键多久」之前得先确定「该不该抬」。
+
+| 规则 | 裁定内容 | M1 验收口径（离线/契约层） |
+|------|----------|----------------------------|
+| **L2 `release_all` 优先级最高** | 任何场景（charge 豁免中、Longest-Hold 未到期、多个 hold 并存、有脉冲排队）下，`release_all=True` 的指令必须**立即释放全部按键**；不得被任何豁免/守卫拦截，也不得“等下一次指令再释放” | 合成指令序列 ≥ 100 组（charge 按住 + 高 `max_hold_guard_ms` + 并发 hold + 未到期脉冲）：`release_all` 之后的期望状态恒为「全部抬键」，期望/实际 diff = 0；L2 回放 0 分叉 |
+| **L3 强制抬键优先于 `charge` 豁免** | `max_hold_guard_ms` 是**硬上限**：按住时长超过 guard 必须强制抬键，`charge_keys` / `hold_exempt_keys` **不能突破**；豁免只免除「常规 Longest-Hold 误杀」，不免除上限 | 离线序列：按住至 guard+1 帧时，理想输出必须为抬键，0 组出现「仍在按住」；反向：合法蓄力（≤ guard）误杀次数 = 0 |
+
+> 待 core 裁定（M1 评审前给结论）：`max_hold_guard_ms = 0` 的语义是「无上限」还是「未声明」。若裁定「无上限」，则 charge 指令必须显式给非零 guard，否则 L3 恒不可满足；若裁定「未声明即非法」，则应在 skills 侧构造点做校验。本文按「charge 指令必须显式非零 guard」预留验收口径。
+
 ---
 
 ## 4. M2 路书与执行（roadbook + skills + decision）
@@ -153,8 +164,8 @@ $ python -m pytest -q
 | ID | 指标 | 阈值 | 方法 |
 |----|------|------|------|
 | M3-1 | 看门狗抬键 | 指令断流后 ≤ 0.4 s + 1 帧（≈417 ms）内全部抬键，20/20 | 硬件电流/示波器实测，非日志自证 |
-| M3-2 | Longest-Hold | 单键持续按住超 `max_hold_guard_ms` 必抬键；`charge` 豁免项 0 误杀 | 20 次篡改指令注入 |
-| M3-3 | `release_all` 延迟 | 决策发出 → 物理全释放 ≤ 50 ms | 示波器 |
+| M3-2 | Longest-Hold / guard 硬上限 | 单键按住超 `max_hold_guard_ms` 必抬键（**含 `charge` 豁免键**，见 §3.1 L3）；合法蓄力（≤ guard）误杀次数 = 0 | 20 次篡改指令注入 + charge 超 guard 注入 |
+| M3-3 | `release_all` 延迟（§3.1 L2 的时序落地） | 决策发出 → 物理全释放 ≤ 50 ms，且在 charge 按住中同样成立 | 示波器 |
 | M3-4 | `cmd_id` 幂等 | 同一 `cmd_id` 重发 100 次，物理只执行 1 次 | 硬件计数 |
 | M3-5 | 拟人化单调不提速 | 同种子逐帧 diff = 0；动作间隔不低于物理可达上限（不允许“加速”）；间隔分布与人类样本 KS 检验 `p ≥ 0.05` | 人类样本 ≥ 2000 次动作 |
 | M3-6 | 测谎/外部干扰 | 断连/超时检测 ≤ 1 帧，`LIE_DETECT` 召回 100%，暂停动作 0 残留按键 | 拔线 ≥ 20 次 |
@@ -329,5 +340,6 @@ A/B 必须**对同一批输入双跑**：同 replay 片段、同 `rng_seed`、�
 |------|------|------|------|
 | 2026-12-31 | v1.0 | 建立 M1~M5 量化验收口径；M5 A/B 口径定稿（`physics_only` vs `with_priors`）；M0 基线 173 passed 落档 | M0 验收（commit `9edffc9`） |
 | 2026-12-31 | v1.1 | 基线改为 `4adaa20` + 194 passed（`test_m0_contracts` 48 / `test_m0_smoke` 146）；M0-6 标记已关闭（`6d270a6` 关闭、`4adaa20` 加固 `pulses`/`desired_holds` 互斥），M0-1~M0-5 复核仍开放；新增 M1-11（`MobEntity.x/y` 可为 `None` 的处置口径）、M3-10（指令合法性构造期护栏）、§8 两行异常场景；A/B 新增第 6 条筛选（剔除目标坐标不可信样本），`filter_version` 升 `m5-ab-v2`；字段快照升版判据改为引用 `ARCHITECTURE_V2 §4.1` | M0.1 复审（`6d270a6`、`4adaa20`） |
+| 2026-12-31 | v1.2 | M0-1 关闭（正式取消 `TaskItem` 契约，跨模块交互统一走 `EdgeBook` + `SkillRequest`/`SkillOutcome` + `StepOutput`，M2 多步队列用包内私有结构）；新增 §3.1 契约优先级规则（L2 `release_all` 最高、L3 guard 硬上限优先于 `charge` 豁免）并给出 M1 离线验收口径；同步 §5 M3-2/M3-3 阈值表述；`max_hold_guard_ms=0` 语义列为待 core 裁定 | 2026-12-31 拍板（取消 `TaskItem`）+ 审查员 L2/L3 裁定 |
 
 维护规则：任何阈值调整必须写进本表并说明“为什么原阈值不成立 + 新阈值的实测依据”。

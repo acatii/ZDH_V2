@@ -1110,4 +1110,65 @@ def tick(self, now: float) -> PerceptionSnapshot:
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
 | v0.1 | 2026-12-31 | M0 初版：快慢线拆解台、失效语义与新鲜度、算力预算与加速选型、标定格式、契约补充建议、参考清单、里程碑指标 |
-| v0.2 | 2026-12-31 | 按仓库实际代码对齐：时间戳改为单调 float 秒（`Frame.ts_qpc` 同源）、帧格式 BGRA8 + stride、复用 `core/slots.LatestSlot`、区分 `stale` 复用帧与卡死、第 8 章重写为基于 `contracts.py` v1 的差异核对（T1~T8 表决项）、并用 `core/failcodes.FailCode` 作为对外报障词汇表 |
+| v0.2 | 2026-12-31 | 按仓库实际代码对齐：时间戳改为单调 float 秒（`Frame.ts_qpc` 同源）、帧格式 BGRA8 + stride、复用 `core/slots.LatestSlot`、区分 `stale` 复用帧与卡死、第 8 章重写为基于 `contracts.py` v1 的差异核对（T1~T8 表决项）、并用 `core.failcodes.FailCode` 作为对外报障词汇表 |
+| v0.3 | 2026-12-31 | M1 骨架落地：新增 §14「实现落地与设计偏差记录」（代码目录、实测预算、6 处偏差、素材缺口） |
+
+---
+
+## 14. 实现落地与设计偏差记录（M1）
+
+### 14.1 落地文件（全部在 `perception/` 内，未改 `core/` / `capture/` / `world_model/`）
+
+```
+perception/
+  __init__.py        导出 PerceptionHub / load_calib / 快照结构
+  frame.py           FrameLike 协议 + to_bgra_view（stride 处理）+ ROI 裁剪 + BgrScratch
+  snapshot.py        PerceptionSnapshot / Ratio / MinimapState / CameraState / MobView / Reason …
+  synth.py           ★纯内存合成帧（CI 无真机驱动入口，非实机结果）
+  hub.py             tick(now) 编排、预算丢弃、复用帧、代数失效、降级与健康度
+  diagnostics.py     分阶段耗时直方图 + 降级状态机
+  calib/loader.py    标定严格校验（未知/缺失字段报错、跨字段自洽、hash 校验）
+  calib/calib_win10_1280x720_100pct_default.json
+  fast/{hpmp,minimap,nametag,terrain,sentinel,phase}.py
+  slow/{backend,detector,buffs,ui_mask,worker}.py
+tests/test_perception_{calib,frame,fast,terrain,slow,hub,budget}.py
+```
+
+`capture.Frame` 尚未落地，因此 perception 用**结构化 Protocol**（`frame.FrameLike`）消费帧；
+属性名与 §2.1 的 `Frame` 字段一一对应，capture 落地后无需改感知侧。
+
+### 14.2 实测预算（1280×720，合成帧，本机 CI 环境；**不是目标集显笔记本**）
+
+| 阶段 | 实测 p95 | 配置预算（`thresholds`） |
+| --- | --- | --- |
+| 血条 / 蓝条 | 0.37 / 0.12 ms | `budget_hpms_ms=0.5`（各） |
+| 小地图（白框缓存 + 黄点 + 滚动） | 1.28 ms | `budget_minimap_ms=1.4` |
+| 名字标签 | 0.71 ms | `budget_nametag_ms=0.8` |
+| 地形配准（30Hz） | 0.01 ms（无底图快速判空） | `budget_terrain_ms=1.2` |
+| 异常哨兵（2Hz，每次 poll） | 0.20 ms | `budget_sentinel_ms=0.5` |
+| 整帧 `tick()` | p95 2.6~3.0 ms | 目标 p95 ≤ 4.0 ms |
+
+阶段预算之和（地形按 30Hz、哨兵按 2Hz 均摊）≈ 3.8 ms ≤ 4.0 ms，由
+`tests/test_perception_budget.py` 做**配置级门禁**；绝对性能仍需在目标机型实测回填。
+
+### 14.3 与 v0.2 设计的偏差（每条都写了原因，评审可直接否）
+
+| # | 偏差 | 原因 | 影响 |
+| --- | --- | --- | --- |
+| 1 | 血条"0 值歧义"分支顺序：`有效列 == 0` 直接走 `AMBIGUOUS_EMPTY` 确认流程（而非先报 `TOO_FEW_PIXELS`） | `min_occupancy=0.03` 时有效列下限≈7 列，占 1% 宽度都不到，原顺序会让 `AMBIGUOUS_EMPTY` 永远不可达 | "满条空血"与"血条被隐藏"都能表达；`TOO_FEW_PIXELS` 专门留给"部分遮挡" |
+| 2 | 小地图滚动改为**相邻两帧**相位相关，不用 EMA 背景 `B` | alpha=0.05 的 EMA 参考图严重滞后，把"累积位移"当"本帧位移"，滚越快误差越大（实测 3 帧内误差翻 3 倍） | 静态图标/动态标记的区分（原 §3.3 的 dynamic_mask）**未实现**，等真实素材 |
+| 3 | 地形配准**必须**有 `cam_hint` 先验，无先验直接判 `LOW_CONF`，不做全局搜索 | 1600×1000 底图 × 1280×720 画面做全局模板匹配远超 1.2ms 预算（集显上 > 100ms） | 首帧定位只能来自小地图；`valid_rects` 已解析但暂未参与剔除 |
+| 4 | 哨兵整帧统计用**等步长抽样**（`view[::20, ::20]`）替代 `cv2.resize(INTER_AREA)` | 带 stride 的三通道视图走 OpenCV resize 慢路径实测 5.2ms，抽样只要 0.05ms，且黑屏/灰屏都是大面积统计量 | 单帧少数像素异常不影响结论；已写进代码注释与本节 |
+| 5 | 死亡判据改为「灰屏 **且** 名字标签消失」，不再用"死亡弹窗亮块"投票 | 死亡/测谎/掉线弹窗的亮块特征同构、ROI 互相重叠，在模板缺失时当独立票只会误报（合成用例已复现） | 弹窗类一律报 `MODAL_SUSPECTED` → 暂译 `FailCode.UNKNOWN`，模板到位后拆成 `LIE_DETECT` / `SERIAL_DISCONNECT` |
+| 6 | 慢线 `MobEntity.x/y` 恒为 `None`，`perception` 不填世界坐标；`MobView.mobs` 里也没有 `bbox` | `MobEntity` 契约 v1 无 `bbox`/`anchor`（§8.2 未拍板，T4 仍悬），无 bbox 就无法在 tick 组装阶段做 cam 换算 | 慢线本轮只交付"有没有/是什么/多可信"；`world_model` 拿到 `x/y=None` 必须显式处理 |
+
+### 14.4 素材缺口（**没有这些就无法出实机结论**）
+
+1. 游戏窗口化截图 ≥ 6 张（满血/半血/空血 × 小地图开/关，PNG 无损、客户区 1:1）——用于回填 `hsv.hp`/`hsv.mp` 与 ROI 真实坐标（当前 ROI 是设计示例值，已按"不与小地图重叠"重排）。
+2. 小地图标记颜色映射（自身/怪物/传送门）——目前 `MinimapDot.kind` 恒为 `"unknown"`，`MinimapState.conf` 在静态模式下恒 0。
+3. 死亡 / 掉线 / 测谎弹窗各 1 张——用于拆开 `MODAL_SUSPECTED` 的三种语义。
+4. Buff 图标截取集（每图标 ≥ 20 张，含 CD 灰态/高亮态）+ 空槽模板——`BuffTracker` 状态机已可测，但图像匹配未接。
+5. YOLO 标注数据集（≥ 2000 帧、≥ 3 地图、含 UI 遮挡与技能特效）+ 现有权重——`MobDetector` 目前只有占位实现。
+6. 目标地图解包地形产物（`plate_<res>.png` + `meta.json`）——`TerrainReader` 已能消费，缺数据。
+7. 目标机型（集显笔记本）实测数据：快线 p95、慢线 15Hz 占用、游戏帧率损失——用于回填上述预算表。
+

@@ -31,6 +31,43 @@ def frames_to_sec(frames: int) -> float:
     return frames / FRAME_HZ
 
 
+def ms_to_frames(ms: float) -> int:
+    """毫秒 → 帧（四舍五入到最近帧）。
+
+    帧换算约定（全仓唯一口径）：
+    - 秒常量 → 帧：``sec_to_frames``；毫秒常量 → 帧：``ms_to_frames``；
+    - 反算只允许 ``frames_to_sec`` / ``frames_to_ms``；
+    - 任何模块禁止自己写 ``round(x * 60)``，否则会出现 15 帧 / 14 帧这种对不齐的经典问题。
+    """
+    if ms <= 0:
+        return 0
+    return int(round(ms * FRAME_HZ / 1000.0))
+
+
+def frames_to_ms(frames: int) -> float:
+    """帧 → 毫秒（精确换算，不做取整）。"""
+    return frames * 1000.0 / FRAME_HZ
+
+
+# --------------------------------------------------------------------------------------
+# 按键保持守卫（Longest-Hold）与 charge 豁免
+# --------------------------------------------------------------------------------------
+
+# 普通「按住」类指令的默认守卫窗口：超过即由安全壳强制抬键。
+DEFAULT_MAX_HOLD_GUARD_MS = 1200
+DEFAULT_MAX_HOLD_GUARD_FRAMES = ms_to_frames(DEFAULT_MAX_HOLD_GUARD_MS)  # 72
+
+# charge 蓄力允许申请的最大守卫窗口（软上限，v1 与固件硬上限对齐）。
+CHARGE_GUARD_CEIL_MS = 3000
+CHARGE_GUARD_CEIL_FRAMES = ms_to_frames(CHARGE_GUARD_CEIL_MS)  # 180
+
+# 固件侧单键硬上限：不可下调、不可关闭（见 docs/CAPTURE_AND_HARDWARE.md §3.5）。
+# 这里只做“唯一真相源镜像”，实际执行在固件；host 侧任何 guard 都不得超过它。
+FW_KEY_HARD_MAX_MS = 3000
+FW_KEY_HARD_MAX_FRAMES = ms_to_frames(FW_KEY_HARD_MAX_MS)  # 180
+
+
+
 # --------------------------------------------------------------------------------------
 # 控制权 / 看门狗
 # --------------------------------------------------------------------------------------
@@ -129,6 +166,22 @@ def _assert_timing_invariants() -> None:
         _require(
             frames == sec_to_frames(sec),
             f"{name}_FRAMES({frames}) 必须等于 sec_to_frames({sec})",
+        )
+    # ---- 按键守卫 ----
+    _require(
+        0 < DEFAULT_MAX_HOLD_GUARD_MS <= CHARGE_GUARD_CEIL_MS,
+        f"默认守卫({DEFAULT_MAX_HOLD_GUARD_MS}) 必须落在 (0, CEIL={CHARGE_GUARD_CEIL_MS}] 内",
+    )
+    _require(
+        CHARGE_GUARD_CEIL_MS <= FW_KEY_HARD_MAX_MS,
+        f"charge 软上限({CHARGE_GUARD_CEIL_MS}) 不得超过固件硬上限({FW_KEY_HARD_MAX_MS})",
+    )
+    for name in ("DEFAULT_MAX_HOLD_GUARD", "CHARGE_GUARD_CEIL", "FW_KEY_HARD_MAX"):
+        ms = globals()[f"{name}_MS"]
+        frames = globals()[f"{name}_FRAMES"]
+        _require(
+            frames == ms_to_frames(ms),
+            f"{name}_FRAMES({frames}) 必须等于 ms_to_frames({ms})",
         )
 
 

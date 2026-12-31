@@ -510,6 +510,7 @@ def test_contract_tuple_fields_are_tuples_not_lists() -> None:
         pulses=[C.KeyPulse("b")],  # type: ignore[list-item]
         hold_exempt_keys=["a"],  # type: ignore[arg-type]
         charge_keys=["a"],  # type: ignore[arg-type]
+        max_hold_guard_ms=1200,
     )
     assert isinstance(command.desired_holds, tuple)
     assert isinstance(command.pulses, tuple)

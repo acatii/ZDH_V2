@@ -131,7 +131,7 @@ class FrameSource(Protocol):
 
 | 后端 | 原理 | 优点 | 已知失败模式 | 采集开销（1080p，参考） |
 | --- | --- | --- | --- | --- |
-| `dxgi` | `IDXGIOutput1::DuplicateOutput` 复制**整个 output**，再按 `client_rect` 裁剪 | 不需要窗口可见/前台，失焦可用，GPU 路径 | `ACCESS_LOST`（UAC、全屏独占、模式切换）、最小化后裁剪区变成别的内容、HDR/10bit 格式需转 BGRA8 | 复制+裁剪约 1~3ms（集显取上界） |
+| `dxgi` | `IDXGIOutput1::DuplicateOutput` 复制**整个 output**，再按 `client_rect` 裁剪 | 不需要窗口可见/前台，失焦可用，GPU 路径 | `ACCESS_LOST`（UAC、全屏独占、模式切换）、最小化后裁剪区变成别的内容、HDR/10bit 格式需转 BGRA8 | 复制+裁剪约 1~3ms（集显取上界）；**M1 实机 1920×1080：avg 6.7ms / p99 13.8ms**（见 §9.3） |
 | `bitblt` | `GetDC(hwnd)` + `CreateCompatibleDC` + `BitBlt` | 简单、快 | 窗口被遮挡/最小化/硬件加速窗口常得到黑图或残影；需要窗口在可见区域 | 约 4ms |
 | `printwindow` | `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)` | 部分场景可拿到被遮挡内容 | 对 D3D 加速渲染的客户端经常白屏/黑屏；偶发卡在窗口线程（需超时保护） | 5~20ms，抖动大 |
 | `mss` | 底层仍是屏幕 `BitBlt` | 依赖成熟、跨版本稳 | 同 `bitblt`：窗口必须在前台可见 | 约 3~6ms |
@@ -637,9 +637,94 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 
 ---
 
-## 9. 变更记录
+## 9. M1 实现附注与实机记录（capture/）
+
+> 本节记录**代码落地后的实际情况**，与前面的设计条目不冲突时以本节实测为准；冲突处已在对应章节标注。
+
+### 9.1 落地文件与职责
+
+| 文件 | 职责 | 状态 |
+| --- | --- | --- |
+| `capture/frame.py` | `FrameSource` 协议、`RawFrame`/`CapturedFrame`/`FrameSurface`/`BufferPool`、`GrabResult` 三态、`ProbeResult`/`SourceHealth` | 完成 |
+| `capture/config.py` | `CaptureConfig` / `SafetyConfig` 全参数与构造期校验（双阈值、fps 判据、退避、回切） | 完成 |
+| `capture/registry.py` | 后端注册表、按 `(priority, 白名单序)` 排序、探测隔离、`build_default_registry()` | 完成 |
+| `capture/supervisor.py` | `measure_luma`/`is_black_surface`、`CaptureCore`（纯逻辑）、`CaptureService`（线程壳 + `core.slots.LatestSlot`） | 完成 |
+| `capture/safety.py` | L0~L3 状态机、`Trigger` 固定分级、动作编排（升档首动作必为 `RELEASE_ALL`）、拉回前台闸门 | 完成 |
+| `capture/win32.py` | 窗口定位、客户区物理矩形、DPI、前台/最小化、`GetLastInputInfo`、GDI/DC 声明 | 完成（只读，无抢焦点调用） |
+| `capture/backends/dxgi.py` | ctypes 直调 D3D11 + Desktop Duplication（无第三方依赖） | 完成，实机验证（见 9.3） |
+| `capture/backends/gdi.py` | `BitBltSource`（次选）、`PrintWindowSource`（兜底，带 120ms 放弃超时） | 完成，BitBlt 实机验证 |
+| `capture/backends/mss.py` | 可选依赖兜底 | 完成，探测验证 |
+| `capture/backends/fake.py` | 脚本化假源（黑屏/失焦/掉帧/分辨率/DPI/失败/丢失/抛异常） | 完成 |
+| `tests/test_m1_capture_*.py` | 帧与判据、状态机、监督器、服务线程、Windows 实机冒烟（不可用即 skip） | 完成，全绿 |
+
+### 9.2 与本文档的对应关系（实现取舍）
+
+| 文档条目 | 实现方式 |
+| --- | --- |
+| §1.1 单槽容量 1 | 直接复用 `core.slots.LatestSlot`，未另造队列；`CaptureService.slot` 即该单槽 |
+| §1.2 元信息严格对齐 `FramePacket` | `CapturedFrame.packet` 逐字段构造 `FramePacket`；`content_seq`/`stale`/`generation`/`client_rect`/`dpi_scale` 留在 `CapturedFrame`，**不进契约** |
+| §1.4 降级不锁 L1 | `_degrade` 只做告警 + 降频（`degraded_fps`）+ `pause_frame_age_ms` 放宽；不触碰安全等级 |
+| §1.6 无新帧≠黑屏 | `GrabStatus.NO_NEW_FRAME` → 复用上一帧：`captured_at` 不变、`content_seq` 不变、`stale=True`、`frame_seq+1` |
+| §1.7 重建/回退 | `_recover`（原地重建，`generation+1`，作废旧帧）→ 3 次失败 `_degrade`；回切需 `min_dwell_s` + 连续 3 次探测成功 |
+| §2 让权分级 | `SafetyStateMachine` 纯逻辑；`CaptureService` 每轮把 `core.triggers` 对齐进状态机，动作进队列由上层执行 |
+| §3 硬件安全壳 | 不在 capture 内实现（属 `hardware_shell`）；capture 只产出 `RELEASE_ALL` 动作 |
+
+### 9.3 实机实测（首次有据可查的数据）
+
+环境：Windows 11 Pro for Workstations，NVIDIA GeForce GT 710（驱动 27.21.14.5671），1920×1080。
+
+| 项 | 实测值 | 备注 |
+| --- | --- | --- |
+| DXGI 桌面复制 | 可用 | `DuplicateOutput` 成功，输出 `\\.\DISPLAY1`，rect `0,0,1920,1080` |
+| DXGI 单帧耗时 | avg **6.7ms**，p99 **13.8ms** | 含 `CopyResource` + `Map` + 裁剪拷贝；比文档估计（1~3ms）高，主因是整帧 staging 回读 |
+| DXGI 出帧 | 连续 8 次均 `new_frame` | 桌面有变化（鼠标/时钟） |
+| BitBlt 整屏 | 1920×1080，stride 7680，可用 | 亮度 246（桌面非黑） |
+| mss | 探测可用 | 未做逐帧抓取验证 |
+| 亮度判据 | 桌面 ~246 / 纯黑 0 | 阈值 8 有效 |
+
+实测踩坑（已修正，留档避免复发）：
+
+1. **`DXGI_OUTPUT_DESC` 字段顺序**：SDK 中 `DeviceName[32]` 在**最前**，RECT 在其后。按直觉把 RECT 放首位会读到位移 32 字节的垃圾坐标（当时读到 `6029404,...`），窗口裁剪偏移会全错。以 `dxgi.h` 原文为准，不靠记忆。
+2. **void 返回的 COM 方法不能判返回值**：`ID3D11Texture2D::GetDesc`、`CopyResource`、`Unmap`、`ReleaseFrame` 均返回 void，用 `HRESULT` 比较会把成功当失败（当时全是 `Texture2D::GetDesc 失败`）。只能靠"结构体是否被填"判定。
+3. `D3D11_CPU_ACCESS_READ = 0x20000`（不是 0x10000）；vtable 索引以 SDK 头文件 `DECLSPEC_XFGVIRT` 顺序逐条核对（`DuplicateOutput` 实为索引 22）。
+
+### 9.4 尚未验证项（不伪造结论）
+
+| 项 | 原因 | 验证条件 |
+| --- | --- | --- |
+| **目标窗口裁剪路径**（DXGI `_crop_rect` + 客户区物理矩形） | 本机无游戏窗口，只跑过整屏路径 | M1/M3 用真实目标窗口跑一次，核对裁剪尺寸与 DPI |
+| **`ACCESS_LOST` 重建时序**（UAC 弹窗、全屏独占切换） | 需要人工触发安全桌面 | 手动切 UAC/Ctrl+Alt+Del 观察 `generation` 自增与恢复耗时 |
+| **PrintWindow 真实窗口** | 无窗口可打；仅验证了"无窗口退化为整屏 BitBlt"与超时放弃代码路径 | 用 D3D 客户端与普通 GDI 窗口各测一次，记录白屏率 |
+| **最小化 / 失焦触发链路** | 假源覆盖了逻辑，真机未跑 | 切窗/最小化各一次，确认 L1 + `RELEASE_ALL` 首动作 |
+| **多显示器 / 负坐标 / 2.0 DPI** | 单屏 100% 缩放 | 接第二屏、切 150%/200% 各跑一次 |
+| **HDR / 10bit 输出** | 本机未开 HDR；代码显式拒绝非 `B8G8R8A8` | 开 HDR 后应得到 `CaptureOpenError`（明确失败而非花屏） |
+| **双机采集卡 / 共享内存源** | M4 才落地 | 按 §1.8 注册 `backend="external"` 即可插入 |
+| **DXGI 在集显笔记本上的耗时** | 本机为独显 GT 710 | 需在集显机型复测 6.7ms 基线是否劣化 |
+
+### 9.5 契约缺口（建议 `SCHEMA_VERSION = 2` 时处理，本轮不动 `core/`）
+
+`FramePacket` 目前只有 `frame_seq/captured_at/width/height/is_black/window_focused/source_name`，缺
+`content_seq`、`stale`、`generation`、`client_rect`（物理像素）、`dpi_scale`。当前这些只存在于
+`CapturedFrame`，上层若要判"画面没变/坐标已失效"必须拿 `CapturedFrame` 而不能只拿 `FramePacket`。
+
+过渡约定（已实现，向下游说明即可）：`packet.captured_at` **在复用帧时不变**，因此
+"`captured_at` 未前进"即为可观测的"无新帧"信号；`generation` 变化则意味着坐标/尺寸映射失效。
+
+### 9.6 `FakeFrameSource` 与测试诉求的映射
+
+| 测试诉求 | 注入方式 |
+| --- | --- |
+| M1-3 黑屏保护 | `step(FakeOp.BLACK, times=N)`（真像素全黑，走亮度判据） |
+| M1-7 让权/失焦 | `step(FakeOp.FOCUS_LOST)` / `step(FakeOp.FOCUS_BACK)` |
+| M1-9 掉帧与重建 | `step(FakeOp.DROP)`（`NO_NEW_FRAME`）、`step(FakeOp.FAIL)`、`step(FakeOp.LOST)`、`step(FakeOp.RAISE)` |
+| 分辨率/DPI 突变 | `step(FakeOp.RESIZE, width=…, height=…)`、`step(FakeOp.DPI_CHANGE, dpi=1.5)` |
+
+---
+
+## 10. 变更记录
 
 | 版本 | 日期 | 说明 |
 | --- | --- | --- |
 | v0.1-draft | 2026-12-31 | M0 初稿：FrameSource 契约与降级链、输入让权、硬件安全壳、interrupts 抽象、contracts 补充建议、旧固件资料清单 |
 | v0.2-draft | 2026-12-31 | M0 拍板落地：①兜底后端降级不再强制锁 `L1`，改告警 + 降频 + 放宽 `pause_frame_age_ms`，判据为实测帧率/黑屏/失焦（§1.4/§1.7/§2.2/§7）；②保留固件 3000ms 硬上限，>3s 蓄力由 host 500ms `renew_hold` 续命（§3.5/§3.5.1）；③新增 N3 `charge_keys` ↔ `movement/expect_hold_ms` 协议映射表与 wire 字段结论（§3.5.2） |
+| v0.3-draft | 2026-12-31 | M1 落地记录：新增 §9 实现附注（文件清单、实现取舍、实机实测 6.7ms/13.8ms、两个实机踩坑、未验证项、`FramePacket` 契约缺口、fake 注入映射）；采集代码见 `capture/`，测试见 `tests/test_m1_capture_*.py` |

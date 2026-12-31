@@ -1,0 +1,120 @@
+{
+  "schema_version": "perception.calib/1",
+  "profile_id": "win10_1280x720_100pct_default",
+  "created_at": "2026-12-31T10:00:00+08:00",
+  "author": "perception-team",
+  "capture": {
+    "window_title_regex": "^MapleStory",
+    "client_size": [1280, 720],
+    "dpi_scale": 1.0,
+    "window_mode": "windowed"
+  },
+  "roi": {
+    "hp_bar": { "x": 24, "y": 168, "w": 214, "h": 16, "inset": 2, "fill_dir": "ltr" },
+    "mp_bar": { "x": 24, "y": 188, "w": 214, "h": 16, "inset": 2, "fill_dir": "ltr" },
+    "minimap": { "x": 12, "y": 12, "w": 168, "h": 128, "border": { "mode": "auto", "tol": 12 } },
+    "name_tag": { "x": 520, "y": 300, "w": 240, "h": 180, "center_priority": true },
+    "buff_bar": {
+      "x": 900, "y": 8, "w": 372, "h": 40,
+      "slot": { "size": 32, "pitch": 36, "count": 10, "order": "ltr" }
+    },
+    "detect_rect": { "x": 0, "y": 0, "w": 1280, "h": 720 },
+    "anomaly": {
+      "death_modal": { "x": 400, "y": 220, "w": 480, "h": 280 },
+      "lie_modal": { "x": 420, "y": 240, "w": 440, "h": 240 },
+      "disconnect_modal": { "x": 420, "y": 240, "w": 440, "h": 240 }
+    }
+  },
+  "ui_mask": [
+    { "x": 0, "y": 0, "w": 1280, "h": 60, "reason": "top_hud" },
+    { "x": 0, "y": 160, "w": 270, "h": 56, "reason": "status_bars" },
+    { "x": 12, "y": 12, "w": 168, "h": 128, "reason": "minimap" },
+    { "x": 900, "y": 8, "w": 372, "h": 40, "reason": "buff_bar" },
+    { "x": 0, "y": 640, "w": 1280, "h": 80, "reason": "bottom_hud" }
+  ],
+  "hsv": {
+    "hp": {
+      "ranges": [[0, 8, 120, 255, 90, 255], [172, 180, 120, 255, 90, 255]],
+      "min_col_ratio": 0.5,
+      "min_occupancy": 0.03,
+      "empty_confirm_frames": 3
+    },
+    "mp": {
+      "ranges": [[100, 130, 110, 255, 90, 255]],
+      "min_col_ratio": 0.5,
+      "min_occupancy": 0.03,
+      "empty_confirm_frames": 3
+    },
+    "minimap_border": { "s_max": 40, "v_min": 200 },
+    "minimap_dot": { "ranges": [[18, 38, 140, 255, 150, 255]], "area_min": 4, "area_max": 400 },
+    "name_tag": { "s_max": 60, "v_min": 200, "row_h_min": 8, "row_h_max": 20 }
+  },
+  "minimap": { "mode": "scrolling", "px_per_unit": 1.0 },
+  "thresholds": {
+    "det_conf": 0.35,
+    "nms_iou": 0.5,
+    "ui_mask_iou": 0.3,
+    "ui_mask_cover": 0.5,
+    "buff_icon_match_min": 0.72,
+    "buff_empty_match_min": 0.9,
+    "buff_absent_frames": 3,
+    "buff_absent_ms": 300,
+    "buff_present_frames": 2,
+    "cam_conf_min": 0.6,
+    "minimap_psr_min": 5.0,
+    "terrain_psr_min": 6.0,
+    "stale_fast_ms": 150,
+    "stale_mobs_ms": 250,
+    "stale_mobs_hard_ms": 800,
+    "stale_buff_ms": 300,
+    "stale_cam_ms": 200,
+    "black_luma": 8,
+    "black_ms": 1500,
+    "capture_stall_ms": 500,
+    "fast_budget_ms": 4.0,
+    "budget_hpms_ms": 0.5,
+    "budget_minimap_ms": 1.4,
+    "budget_nametag_ms": 0.8,
+    "budget_terrain_ms": 1.2,
+    "budget_sentinel_ms": 0.5,
+    "budget_factor": 3.0,
+    "minimap_relocalize_ms": 5000,
+    "minimap_max_dotless_frames": 30,
+    "minimap_max_align_fail_frames": 15,
+    "minimap_search_radius": 24,
+    "minimap_downsample_w": 96,
+    "minimap_downsample_h": 72,
+    "minimap_border_white_ratio": 0.85,
+    "minimap_border_max_offset": 12,
+    "minimap_border_close_ratio": 0.9,
+    "nametag_min_row_aspect": 2.5,
+    "sentinel_period_frames": 30,
+    "gray_sat_max": 40,
+    "gray_ratio_min": 0.85,
+    "death_confirm_frames": 2,
+    "modal_bright_ratio_min": 0.25,
+    "modal_contrast_min": 30,
+    "modal_confirm_frames": 2,
+    "terrain_max_fail_frames": 60,
+    "terrain_retry_ms": 5000,
+    "terrain_patch_w": 256,
+    "terrain_patch_h": 144
+  },
+  "terrain": {
+    "map_id": 100000000,
+    "plate": "assets/terrain/100000000/plate_1280x720.png",
+    "meta": "assets/terrain/100000000/meta.json",
+    "px_per_unit": 1.0,
+    "origin": [0, 0],
+    "search_radius": 24,
+    "enabled_when_minimap_down": true
+  },
+  "model": {
+    "path": "models/mob_yolo11n_int8.onnx",
+    "input_size": [640, 352],
+    "classes": ["snail", "mushroom", "slime"],
+    "normalize_in_graph": true,
+    "backend_preference": ["openvino", "dml", "cpu"]
+  },
+  "hash": "sha256:3da07ecfdbf564037daf4f143af49112867ebf76f1429a96121b94fa674e9533"
+}

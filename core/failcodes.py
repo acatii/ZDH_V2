@@ -32,6 +32,33 @@ class FailCode(str, Enum):
 _MINUTE_SEC = 60.0
 
 
+def coerce_failcode(raw: object) -> FailCode:
+    """把任意输入收敛成 ``FailCode``（未知一律 ``UNKNOWN``，绝不抛错）。
+
+    为什么需要它：回放/日志/外部接口（示波器脚本、UI 通知、硬件回执）里出现的往往是
+    字符串或旧版本遗留下来的名字。核心链路**只认枚举**，边界处的转换必须集中在这里，
+    否则每个模块都会写一份 `try: FailCode(x) except ValueError:`，然后各自兜底到不同的值。
+
+    规则：
+    - 已经是 ``FailCode`` → 原样返回；
+    - 字符串 → 先按枚举值精确匹配，再容忍首尾空白与大小写；
+    - 其它类型（None / 数字 / 对象）→ ``UNKNOWN``。
+    """
+    if isinstance(raw, FailCode):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text:
+            try:
+                return FailCode(text)
+            except ValueError:
+                try:
+                    return FailCode(text.upper())
+                except ValueError:
+                    return FailCode.UNKNOWN
+    return FailCode.UNKNOWN
+
+
 class FailCodeAggregator:
     """线程安全的分钟级失效码计数器（纯内存、零 IO、无外部时钟）。
 

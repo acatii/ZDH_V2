@@ -137,16 +137,49 @@ StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConf
 |------|----------|----------|--------|
 | `tap` 点按 | `pulses=[KeyPulse(key, hold_ms=...)]` | 由安全壳按时长自动释放 | 不参与 Longest-Hold |
 | `hold` 按住 | `desired_holds=(key,)` | 下一次指令改写或 `release_all` | 超过 `max_hold_guard_ms` 强制抬键 |
-| `charge` 蓄力 | `desired_holds` + `hold_exempt_keys=(key,)` | FSM 收到蓄力完成回执后主动释放 | **豁免**（合法蓄力，不抬键） |
+| `charge` 蓄力 | `desired_holds` + `charge_keys` + `hold_exempt_keys=(key,)` | FSM 收到蓄力完成回执后主动释放 | **不豁免链路看门狗与单键硬上限，仅豁免普通键 Longest-Hold 误杀** |
+
+### 5.1 指令优先级（写死，不得协商）
+
+按优先级从高到低，**上游短路、下游无条件服从**：
+
+1. **`release_all=True` 优先级最高（L2）**：任何场景下必须立即释放全部按键——包括 charge 蓄力中、
+   Longest-Hold 未到期、多个 hold 并存、有脉冲排队。不得被任何豁免/守卫拦截，也不得“等下一次指令再释放”。
+   构造期强制：`release_all=True` 时 `desired_holds` / `pulses` / `charge_keys` / `hold_exempt_keys` 必须全空，非空即 `ValueError`。
+2. **强制抬键上限优先于 `charge` 豁免（L3）**：`max_hold_guard_ms` 是**硬上限**，按住的真实时长超过它必须强制抬键；
+   `charge_keys` / `hold_exempt_keys` **不能突破**该上限，豁免只免除“普通键 Longest-Hold 误杀”，不免除上限。
+3. **`priority` 数值只用于“同一帧内多条普通指令”的排序**，且**不能用于压过 L2/L3**：
+   `priority` 与 `release_all` 走的是两条分支——`release_all` 是短路分支（不进优先级比较，直接全释放），
+   `priority` 只在“都是普通指令”时生效；L3 的硬上限由安全壳计时器独立判定，与 `priority` 无关。
+
+`max_hold_guard_ms` 语义裁定（回答 `docs/TEST_AND_EVAL_PLAN.md` §3.1 的待裁项）：
+
+| 取值 | 语义 | 合法性 |
+|------|------|--------|
+| `0` | **未声明 guard**（等价“无守卫”），仅当本指令没有 `hold_exempt_keys` 时允许 | 合法 |
+| `> 0` | 本指令的守卫窗口（硬上限） | 合法；charge 指令**必须**显式给非零值 |
+| `< 0` | 非法 | 构造期 `ValueError` |
+
+两条守卫不变式（`skills` 构造 charge 指令时必须满足，`hardware_shell` 负责执行与兜底）：
+
+```
+guard >= expect_hold_ms + charge_grace_ms      # 合法蓄力不许被误杀
+guard <= FW_KEY_HARD_MAX_MS                    # 不得越过固件单键硬上限（3000ms）
+```
+
+帧换算约定（全仓唯一口径，见 `config/timing.py`）：秒 → `sec_to_frames()`，毫秒 → `ms_to_frames()`；
+上表两个不变式在帧域比较时必须先换算成帧再比较，禁止各处自己写 `round(x * 60)`。
 
 配套约束：
-- `release_all=True` 的指令优先级最高，任何场景都可立刻全部抬键；
 - **豁免必须与蓄力绑定（构造期强制）**：`ShellCommand` 要求 `hold_exempt_keys ⊆ charge_keys ⊆ desired_holds`；
-  未声明 charge 就豁免、charge 键没被按住、豁免键不在 charge 集合内，三种越权组合一律 `ValueError` 拒绝构造。
-  这是防止上层把任意键标成“豁免”从而绕过 400ms 看门狗的硬闸，靠评审骂人是不够的；
+  未声明 charge 就豁免、charge 键没被按住、豁免键不在 charge 集合内，三种越权组合一律 `ValueError` 拒绝构造；
+- **`hold_exempt_keys` 非空 ⇒ `max_hold_guard_ms > 0`**：没有守卫窗口的“豁免”等于永久按住，构造期直接拒绝；
 - **`pulses` 与 `desired_holds` 必须不相交（构造期强制）**：同一个键“既持续按住又定时脉冲”没有可判定语义，
   安全壳无法解释这一帧到底该按住还是该抬，因此构造即 `ValueError`；同一键的重复脉冲仍合法（连击）；
-- `priority` 由 decision 给出，安全壳只认数值，不认来源（`trigger_source` 仅用于日志与回填）。
+- `priority` 由 decision 给出，安全壳只认数值，不认来源（`trigger_source` 仅用于日志与回填）；
+- 数值上限收口在 `config/timing.py`：`DEFAULT_MAX_HOLD_GUARD_MS=1200`、`CHARGE_GUARD_CEIL_MS=3000`、
+  `FW_KEY_HARD_MAX_MS=3000`（固件硬上限镜像，不可下调、不可关闭）。`core` 层只做结构性校验（不 import `config`），
+  数值上限由 `hardware_shell` 在 M3 执行。
 
 ## 6. `drop_down` 三段下跳时序
 
@@ -250,6 +283,6 @@ jump_across  →  jump_across|gap=<16px 桶>|dy=<64px 桶>
 | `mobs_age_ms` 默认值 | **已采纳**：改为 `float \| None = None` | `0.0` 会被误读为“刚刚检测到”，默认值不许撒谎 |
 | 时间戳单位 | **保持 float 单调秒**，不改成 ms 整数 | 换单位是破坏性变更，需与黑匣子/回放一起改；本仓库统一 `*_at` 秒、`*_ms` 毫秒 |
 | `FramePacket` 富字段（撕裂检测/像素格式/ROI） | **暂不并入 schema 1**，M1 定稿后再升 `SCHEMA_VERSION = 2` | 采集侧尚未实现，先冻结最小契约，避免空字段成为事实负担 |
-| 空集与未知的区分（`mobs=()` vs 未知） | **M1 前裁定**，倾向 schema 2 增加显式“未知”表达 | 决策层会据此误判“清图完成”，属语义缺陷而非字段缺失 |
+| 空集与未知的区分（T4 / T6 裁定） | **已裁定，不加字段**：`mobs=()` 且 `mobs_age_ms is None` ⇒ **未知**（本轮没看到/感知未产出）；`mobs=()` 且 `mobs_age_ms is not None` ⇒ **已知本帧无怪**（真的清图了） | 组合语义已经能无歧义表达三种状态（未知 / 空场景 / 有怪），再加 `mobs_known` 之类的布尔字段只会产生第二真相源与“两个字段互相矛盾”的新故障模式；决策层必须按 `mobs_age_ms` 判空，禁止只看 `mobs` 长度 |
 | `MobEntity` 的 `world_x/world_y` | **不进 schema 1** | 世界坐标只能由 `world_model` 唯一写入，感知层填坐标会破坏铁律三 |
 | `MobEntity.x/y` 可空（T5 拍板） | **已采纳**：改为 `float \| None`，`None`＝该维度不可信 | 半个坐标算出的落点比“没有坐标”更危险；下游忘判空会在算术处立刻 `TypeError`，不允许静默降级 |

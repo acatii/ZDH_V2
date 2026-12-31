@@ -853,9 +853,59 @@ data/
 
 ---
 
+### 16.2 M1 骨架落地（本轮已交付代码，仅限 `ui/`）
+
+本轮只交付“双进程协议薄层 + Overlay B 档绘制 Mock”，**不含**五页签表单、Qt 视图与打包（Q9 仍待实测）。
+
+**交付清单（`ui/`）**
+
+| 模块 | 职责 | 关键约束 |
+| --- | --- | --- |
+| `ui/protocol/messages.py` | 控制面 JSON 行协议、命令/事件枚举、`cmd_id` 发号器（uint32，从 1 起，耗尽抛错不回绕） | 构造即校验；未知命令名直接拒绝；协议版本更高则要求升级客户端 |
+| `ui/protocol/lease.py` | 唯一心跳租约（`claim/granted/busy/renew/release/poll`） | 250ms 续租、宽限取自 `config.timing.DASHBOARD_LEASE_GRACE_SEC`；纯状态机，时间由调用方传入 |
+| `ui/protocol/telemetry.py` | 遥测共享内存**只读**消费（seqlock）+ 10Hz 合并 + 订阅计数 | 读者用 `ACCESS_READ` 映射；读不到只返回 `None` 并记录原因，不抛异常 |
+| `ui/protocol/snapshot_codec.py` | `WorldSnapshot` 摘要与 JSON 编解码（唯一一份） | `MobEntity.x/y=None` 原样保留，不补 0；未知字段忽略、版本更高拒绝 |
+| `ui/overlay/renderer.py` | B 档绘制指令生成（坐标十字 / VR 框 / 怪物框 / 灰框问号 / HUD 文案） | 与后端无关的 `DrawOp` 列表；不 import Qt；绘制顺序固定 |
+| `ui/overlay/recording.py` | 录制序列 JSONL 读写 + 只读游标 | 离线工具，不在渲染路径做 IO |
+| `ui/overlay/__main__.py` | Mock 演示：`python -m ui.overlay [--record x.jsonl] [--grid]` | 无 Qt、无引擎进程即可跑 |
+| `ui/tests/` | 76 条自检（`python -m pytest ui/tests -q`） | 含“越界依赖静态扫描”：禁止 import 引擎实现与 Qt |
+
+**遥测共享内存布局（v1，写端归 runtime，读端归 `ui`，双方必须一致）**
+
+头部 64 字节（小端）：
+
+| 偏移 | 字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| 0 | `magic` | 8s | 固定 `ZDHTELE1` |
+| 8 | `layout_version` | u32 | 当前 `1`，不匹配即拒绝连接 |
+| 12 | `payload_version` | u32 | 当前 `1`，与摘要 schema 解耦 |
+| 16 | `slot_count` | u32 | 默认 `8`（允许 2~64） |
+| 20 | `slot_size` | u32 | `8 + payload_capacity` |
+| 24 | `payload_capacity` | u32 | 默认 `8192`（允许 256~65536） |
+| 28 | `subscribers` | u32 | **唯一允许 UI 写的字段**（Overlay 会话生命周期持有） |
+| 32 | `write_seq` | u64 | 写端发布计数，仅供诊断 |
+| 40~63 | 保留 | - | 必须置 0 |
+
+每个槽 = `seq:u64` + 负载（UTF-8 JSON：`{"payload_version":1,"summary":{...}}`，右侧补 0）。
+`seq` 语义：`0` = 从未写；**奇数 = 写端正在写**；偶数 = 稳定帧；读者两次读到的 `seq` 不一致即丢弃该槽。
+
+**零开销落点（UI 侧只有这三条）**
+
+1. `TelemetrySession.open()` 先 `subscribers += 1` 再映射；`close()` 先解除映射再 `-= 1`，计数归零后引擎不再做任何 Overlay 专用打包；
+2. 关闭即释放 `mmap`，不保留定时器、不保留心跳、不留后台线程；
+3. Overlay 渲染层只拿得到 `TelemetryReader`（只读映射），拿不到任何写句柄，也不 import `TelemetryPublisher`。
+
+**本轮明确未做（M1 余项）**
+
+- Qt 视图层（Dashboard 三段式布局、状态栏 7 元素、底部 5 按钮）、五页签表单与向导；
+- `DrawOp → QPainter` 后端（当前环境未安装 PySide6，写了也无法验证，故不交付未验证代码）；
+- 单文件 `.exe` 打包与 Q9（体积/冷启动）实测；
+- 引擎侧打包端只在本文登记布局，正式实现归 runtime。
+
 ## 17. 变更记录
 
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
 | v0.1 | 2026-12-31 | M0 初稿：架构、租约、热更新、Dashboard、5 页签、Overlay、告警、回放、线程预算、待确认问题；并与采集/硬件文档对齐 `L0~L3` 映射、`DIAG?` 字段、`cmd_id` 双空间、DPI 声明 |
 | v0.2 | 2026-12-31 | 回填三项拍板结论：① 双进程架构定稿（§2.1 增加进程归属与单实例约定）；② 站稳判定统一 `abs(vx)/abs(vy) <= 15 px/s` + K=6 帧，M2 再评估放宽至 20（§4.3）；③ `trace.bin` 字段唯一真相源归 `replay_v2`，UI 为只读消费者（§11.1/§11.2）；§15 拆分为「已拍板 / 仍待确认」 |
+| v0.3 | 2026-12-31 | 新增 §16.2：M1 骨架落地清单（协议薄层 / 租约 / 遥测只读消费 / Overlay B 档绘制 Mock）、遥测共享内存 v1 布局与零开销落点；明确本轮不做 Qt 视图、表单、打包与 QPainter 后端 |
