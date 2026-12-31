@@ -11,9 +11,9 @@
 
 | 里程碑 | 状态 | 阻断项 |
 |--------|------|--------|
-| M0 地基与契约 | ✅ 通过（M0 + M0.1 复审） | 无（`python -m pytest -q` 当前 → 517 passed，含 `tests/` 441 + `ui/tests` 76） |
+| M0 地基与契约 | ✅ 通过（M0 + M0.1 复审） | 无（`python -m pytest -q` 当前 → 715 passed，含 `tests/` 618 + `ui/tests` 97） |
 | M1 感知闭环 | 🟡 部分通过 | L1 离线 6 项（M1-3/6/7/9/10/11）已达成；M1-1/2/4/5/8 需实机采集（见 §3.2） |
-| M2 路书与执行 | ⬜ 未开始 | `teleport_dist` 等 6 项未标定 ⇒ 传送边必须禁用 |
+| M2 路书与执行 | 🟡 离线部分通过 | L1 离线全绿（烘焙/时序/抢占/拉黑/唯一出口/双跑一致，见 §1.8）；实机指标 M2-1/3/5/6/7/8/9 待补；`teleport_dist` 等 6 项未标定 ⇒ 传送边持续禁用 |
 | M3 安全与拟人化 | ⬜ 未开始 | 物理缩放规则（`speed_pct → climb_speed`）为工程假设，需本阶段实测裁决 |
 | M4 记忆与巩固 | ⬜ 未开始 | `replay_v2` 落盘格式未定稿 |
 | M5 产品化 + 离线巩固器 A/B | ⬜ 未开始 | A/B 口径已定稿（见 §7.2） |
@@ -37,24 +37,24 @@
 3. **不猜参数**：缺少标定值的项（如 `teleport_dist`）在测试里只能用“功能被禁用/回退”的断言，绝不写猜测阈值。
 4. **只测不改**：测试侧不修业务代码；缺陷退回核心架构，并附最小复现。
 
-### 1.3 基线结果（M0 → M1 第一批，实跑记录）
+### 1.3 基线结果（M0 → M2 离线验证轮，实跑记录）
 
-当前基线（M1.5 验证轮，`ea01020` + 其后各角色新增用例）：
+当前基线（M2 离线验证轮；`test_m2_*` 由执行/硬件/拟人化各角色落地，测试侧本轮补缺口）：
 
 ```
 $ python -m pytest -q
-517 passed in 23.72s
-$ python -m pytest -q <感知/采集 15 个文件>
-168 passed in 9.10s
+715 passed in 14.69s
+$ python -m pytest -q --collect-only
+715 tests collected in 1.71s
 ```
 
-- 用例分布（`tests/` 441 + `ui/tests` 76 = **517**）：`test_m0_contracts` 48、`test_m0_smoke` 146、`test_m1_capture_*`（core 14 / frame 12 / live_win32 8 / safety 12 / service 7 / target_gone 14）、`test_m1_emit_command` 4、`test_m1_hold_guard_ceiling` 6、`test_m1_perception` 40、`test_m1_persistence` 12、`test_m1_shell_invariants` 15、`test_perception_*` 94、**本轮新增 `test_layer_boundaries` 7、`test_repo_hygiene` 2**。
-- 合计 **517 passed，零 skip、零 xfail**；感知/采集子集 168 passed（真实素材标定 `test_perception_realcalib` 11 项、进程消失检测 `test_m1_capture_target_gone` 14 项均无回归）。
-- 历史沿革：M0 首验 173（`9edffc9`）→ M0.1 194（`6d270a6`/`4adaa20`）→ M1 第一批 326（`7c66428`）→ 测试第二批 363 → 454（补 `ui/tests`）→ 457（B1 + 接线复核）→ **517**（M1.5）。
-- ✅ 门禁缺口已修复：`pyproject.toml` 为 `testpaths = ["tests", "ui/tests"]`，UI 76 项已纳入全量。
+- 用例分布（`tests/` 618 + `ui/tests` 97 = **715**）：`test_m0_contracts` 48、`test_m0_smoke` 146、`test_m1_capture_*`（core 14 / frame 12 / live_win32 8 / safety 12 / service 7 / target_gone 14）、`test_m1_emit_command` 4、`test_m1_hold_guard_ceiling` 6、`test_m1_perception` 40、`test_m1_persistence` 12、`test_m1_shell_invariants` 15、`test_perception_*` 94、`test_layer_boundaries` **18**、`test_repo_hygiene` 2、**M2 系列 `test_m2_capture_calibration` 13 / `test_m2_decision` 25 / `test_m2_hardware_ascii` 22 / `test_m2_hardware_dispatch` 10 / `test_m2_humanize` 8 / `test_m2_roadbook` 31 / `test_m2_skills` 28**。
+- 合计 **715 passed，零 skip、零 xfail**；感知/采集子集无回归（真实素材标定 `test_perception_realcalib` 11 项、进程消失检测 `test_m1_capture_target_gone` 14 项）。
+- 历史沿革：M0 首验 173（`9edffc9`）→ M0.1 194（`6d270a6`/`4adaa20`）→ M1 第一批 326（`7c66428`）→ 测试第二批 363 → 454（补 `ui/tests`）→ 457（B1 + 接线复核）→ 517（M1.5）→ **715**（M2 离线轮；含各角色并行新增，本轮测试侧新增 25 项：`test_m2_hardware_dispatch` +3、`test_m2_roadbook` +5、`test_m2_skills` +3、`test_m2_decision` +3、`test_layer_boundaries` +11）。
+- ✅ 门禁缺口仍为关闭状态：`pyproject.toml` 为 `testpaths = ["tests", "ui/tests"]`，UI 97 项已纳入全量。
 - 耗时随机器与字节码缓存波动，**通过判据只看 passed 数与 0 skip/0 xfail，不看秒数**。
 - 运行环境：Windows / Python 3.11+ / pytest ≥ 7，`pyproject.toml` 已设 `pythonpath=["."]`。
-- 零 IO 声明：仅 `test_m0_smoke.py` 读取 `config/physics_profile.json`；`test_perception_realcalib` 读真实标定素材；其余全部内存对象、不建窗口、不开 GPU、不读真实时钟。
+- 零 IO 声明：仅 `test_m0_smoke.py` 读取 `config/physics_profile.json`、`tests/m2_support.py` 读同一真相源；`test_perception_realcalib` 读真实标定素材；其余全部内存对象、不建窗口、不开 GPU、不读真实时钟。
 
 **时间敏感用例加固（UI 侧反馈的抖动）**：`test_latest_applies_precise_action_age_gate` 原写法用真实时钟 + `sleep(0.05)`，全量并行时采集线程可能在这 50ms 内插进一帧新帧（帧年龄≈0）导致偶发失败。现改为注入可控时钟 `_StepClock`（冻结 + 显式 `advance`），并**先停线程再推进时钟**，年龄完全由测试决定：`age == limit` 不算过期、`age > limit` 必过期。单跑 8 次 + 全量 3 次全绿，未改任何业务逻辑。
 
@@ -163,9 +163,74 @@ $ git ls-files | 逐个检查体积 > 1MB
 
 结论：`data/`、`models/`、`*.pt`、`*.onnx` 四条必需规则全部命中，且无大文件被追踪；另额外命中 `*.log`。规则本身由 `tests/test_repo_hygiene.py`（2 用例）锁定：必需规则缺失即红、否定规则（`!`）不得把权重/数据重新放出。
 
+### 1.8 M2 离线覆盖矩阵（roadbook + skills + decision + humanize + dispatch）
+
+**边界先说清**：本节全部是 L1 离线证据，只证明“实现符合契约与配置常量”，**不证明游戏真的如此**。
+实机指标（M2-1/3/5/6/7/8/9）仍按 §4 执行，`teleport_dist` 等未标定项继续按 §1.2 铁律 3 只断言“功能被禁用”。
+
+**① 出站唯一出口与降级（`tests/test_m2_hardware_dispatch.py`，10 用例）**
+
+| 验收要求 | 用例 | 关键断言 |
+|----------|------|----------|
+| 降级 `cmd_id` 走独立单调空间 | `test_degrade_id_comes_from_injected_monotonic_allocator`、`..._default_allocator_is_independent_of_command_id_space`、`..._allocator_never_goes_backwards_if_caller_ids_are_huge` | 注入分配器起点生效；默认分配器 ≥ `DEGRADE_ID_BASE`；调用方 id 超过起点时自动抬到 `调用方 + 1`；**绝不等于 `cmd_id + 1`** |
+| 连续/并发不撞号 | `test_repeated_degradations_get_distinct_increasing_ids`、`test_concurrent_degradation_never_collides` | 同一条越界指令连降两次得 `start`/`start+1`；8 线程 × 50 次分配共 400 个 id 全不重复（撞号 = 降级指令被安全壳当重复丢弃） |
+| 正常路径不占降级号 | `test_normal_command_does_not_consume_a_degrade_id` | 通过校验后 `allocator.peek()` 不动，随后真降级仍从起点发号 |
+| 分配器构造期校验 | `test_allocator_rejects_negative_start` | 负起点 `ValueError`（否则首次降级即产出非法 id） |
+| 降级时间戳取“现在” | `test_degrade_timestamp_is_now_not_inherited` | 注入时钟值生效，且不等于原指令 `issued_at` |
+| 归因可区分 | `test_guard_rejection_is_attributed_separately_from_normal_command` | `EmitCause.HOLD_GUARD_REJECTED` + `fallback_of == 原 cmd_id` + `released=True`，普通指令为 `NORMAL`/`released=False`/`fallback_of is None` |
+| 降级本体干净 | `test_degraded_command_payload_is_always_clean_release` | `release_all=True`、`priority=RELEASE_ALL_PRIORITY`、四个键字段全空、`trigger_source=SW_CMD` |
+
+**② 烘焙与路书（`tests/test_m2_roadbook.py`，31 用例）**
+
+- 静态地图 dict 往返、越界几何拒绝；运动学解析式（最大跳高 77.006px、同高滞空 0.555s、够不到返回 `None`、向下滞空长于向上）；
+- 烘焙确定性（同输入同产物）、种类齐全且 `teleport` 边为 0、期望拓扑、150px 高台不得凭空生边、每条边窗口落在源/目标平台内、`drop_down` 超时不短于自身动作段、目录面与细则面共享字段一致、`edge_id` 唯一且两表同键；
+- 本轮新增：`test_book_carries_physics_signature_and_build_time`（指纹与 `built_at` 原样落档）、`test_signature_is_trimmed_not_guessed`（首尾空白裁掉，不猜内容）、`test_same_physics_different_signature_keeps_edges_but_changes_signature`（边可相同但指纹必须可区分，`decision` 靠它判“物理已变”）、`test_safe_rest_spot_falls_back_when_no_platform_qualifies`（无严格候选时退化到可达平台，避免精力耗竭后抽搐）、`test_teleport_below_min_distance_produces_no_edges`（标定值小于最小传送距离 ⇒ 零传送边）。
+
+**③ 技能时序（`tests/test_m2_skills.py`，28 用例）**
+
+| 验收要求 | 用例 | 关键断言 |
+|----------|------|----------|
+| 下跳三段数值即实测值 | `test_drop_down_constants_are_measured_values_with_derived_frames` | `0.10 / 60ms / 0.08 / 0.25` 秒逐项锁定；帧 `6 / 4 / 5 / 15`；`DROP_TOTAL_SEC=0.24` ⇒ `DROP_TOTAL_FRAMES=14` **由 `sec_to_frames` 派生**（不是手写 6+4+5=15）；空中锁定帧 ≥ 动作总帧 |
+| 阶段边界精确到毫秒 | `test_drop_down_phase_boundaries_are_exact` | 0.099 不点跳；0.10 点一次且 `delay_ms=0 / hold_ms=60`；0.159 不重复；0.16 进第三段（只按住「下」）；0.239 仍按住；0.24 全松但**未判完成** |
+| 非阻塞蓄力 | `test_charge_is_frame_driven_and_never_blocks` | 0.0/0.1/0.2/0.3 每帧都有意图、`charge_keys=("attack",)`、`outcome is None`；0.4s 才 `COMPLETED` 并清空按键与豁免 |
+| 蓄力可抢占 | `test_long_charge_can_be_preempted_without_waiting` | 2900ms 蓄力在 0.15s 被中止，`externally_interrupted=True`，引擎立即 `is_idle` |
+| 其余 | 走/跳/爬完成条件、起跳点自靠近、错误起点平台 `PRECONDITION_FAILED`、超时、空中锁定拒跳、冷却、三语义按键、`tap` 连击节拍、无目标/低蓝/蓝量未知放行、时间倒退抛错 |
+
+**④ 决策（`tests/test_m2_decision.py`，25 用例）**
+
+- 五类安全抢占（失焦 / 让权 / 空血 / 换图 / 指纹变化）一律 `release_all` + `PRIO_SAFETY`，且先中止在跑技能；本轮新增 `test_safety_preemption_beats_combat_and_move_on_the_same_frame`：同帧同时满足战斗与转场时安全抢占必须赢且只发一条；
+- 唯一出口静态守卫 + 守卫越界自动降级（`|degraded` 标签、只发一条全抬键）；
+- 规划四态（move / combat / rest / idle / `move:no_route` 不乱按）；
+- 拉黑分级 TTL：超时 `BLACKLIST_TIMEOUT_TTL_SEC=8s`、前置失败 `BLACKLIST_PRECONDITION_TTL_SEC=2s`（本轮新增 `test_precondition_failure_uses_shorter_ttl_than_timeout`，并断言前者严格小于后者）；
+- 精力四态（含“还在滑行不算休息”）；行为树 Sequence/Selector/RUNNING；
+- **逐帧可复现**：`test_same_seed_reproduces_identical_step_outputs_frame_by_frame` 对整份 `StepOutput`（指令 + 边号 + 状态标签）做 4 帧逐帧相等断言，拟人化开/关各跑一遍，并先断言样本真的产生按键（防“全空输出也一致”的假绿）。
+
+**⑤ 拟人化（`tests/test_m2_humanize.py`，8 用例）**
+
+同种子同抖动、不同种子不同抖动、起手只延后/保持只缩短（20 个种子扫描）、保持时长有硬下限、安全路径与 `release_all` 原样透传且**不消耗随机数**（`rng.draws == 0`，否则随机序列会随安全事件漂移）、身份字段（`cmd_id`/`priority`/`issued_at`/`desired_holds`）不变、负配置项拒绝。
+
+**⑥ 分层边界扩到四个纯逻辑层（`tests/test_layer_boundaries.py`，7 → 18 用例）**
+
+| 规则 | 内容 | 用例 |
+|------|------|------|
+| 依赖方向白名单 | `roadbook`（`core` / `config.timing` / `memory.geom_bucket`）、`skills`（`core` / `config` / `hardware_shell.guard`）、`decision`（`core` / `hardware_shell.dispatch` / `humanize.modifier` / `roadbook`）、`humanize`（`core`）；未登记依赖即红 | `test_engine_layers_only_depend_on_their_registered_modules`（4 个包各一条） |
+| 精确禁令 | `skills` 不得 import `hardware_shell.dispatch`（技能只产 `SkillIntent`）；`roadbook` / `humanize` 不得 import 任何 `hardware_shell` | `test_purity_scanner_detects_known_violations`（自检）+ 上条 |
+| 无 IO / 时钟 / 阻塞 | 四个包禁止 import `time/os/io/socket/subprocess/serial/cv2/PySide6/threading/multiprocessing/shutil/requests`，禁止调用 `sleep()` 与裸 `open()`（时间只能取 `WorldSnapshot.captured_at`） | `test_engine_layers_have_no_io_clock_or_sleep`（4 个包各一条） |
+| 出站唯一出口 | `decision/` 全包不得出现 `.send()`；且 `manager.py` 必须实测接线 `emit_command()`（防“什么都不发”也算通过） | `test_decision_never_calls_send_directly`、`test_decision_routes_through_emit_command` |
+| 反假绿 | 扫描文件数下限（`roadbook 6 / skills 5 / decision 5 / humanize 2`）纳入既有 `test_scan_scope_is_not_empty`；原有 capture/perception 六条规则全部保留 | 既有 7 条 + 新增 11 条 |
+
+**覆盖缺口（明确未覆盖，不在本轮宣称通过）**：
+
+1. **实机时序偏差**（M2-7 `drop_down` 三点 ±1 帧、M2-9 `STUCK` 检出与恢复）——离线只能锁常量与代码路径，落不到真实按键时刻；
+2. **真实地图召回/连通性**（M2-1/M2-2）——当前全部使用 `roadbook/synthetic.py` 合成地图，未接真实解包图；
+3. **烘焙耗时**（M2-3）——无基准用例；
+4. **单边成功率与落点误差**（M2-5/6/8）——需 `ReplayRecord` 实采样本与桶内统计，尚无数据；
+5. **`decision` 与真实 `SkillEngine` 的守卫越界路径**——真实技能不会产出越界意图，该分支目前只由假引擎覆盖（`_FakeEngine`），等价于“只验证了降级逻辑，没验证真实意图是否可能越界”。
+
 ---
 
 ## 2. 指标通用定义
+
 - **成功率**：`成功次数 / 尝试次数`；同时给出 `beta_smooth_rate(成功, 尝试)`（Beta(1,1) 平滑）用于小样本比较。
 - **分位数**：`p50 / p95 / p99`，样本量 `n ≥ 200` 才允许报 p99。
 - **置信区间**：bootstrap 1000 次重采样；按**桶/会话**聚类重采样，禁止按帧重采样（帧间强相关，会低估方差）。
@@ -447,5 +512,6 @@ A/B 必须**对同一批输入双跑**：同 replay 片段、同 `rng_seed`、�
 | 2026-12-31 | v1.4 | 全量基线 **454 passed**（`tests/` 378 + `ui/tests` 76，`testpaths` 已补全，上一版上报的门禁缺口关闭）；新增 §1.6 B1 指令安全不变量覆盖矩阵（`tests/test_m1_shell_invariants.py` 15 用例 / 12 条场景，含 `release_all` 互斥四组反例、豁免必须正 guard、负 guard、零 guard 无豁免正例、短路优先）；M0-2 改为「函数已实现、调用点接线待 M1 复核」（全仓仅定义处与测试调用）；标注 `dirty` 双向校验与 `coerce_failcode` 六态复用既有用例 | 审查意见 B1 |
 | 2026-12-31 | v1.5 | 基线 **457 passed**（`tests/` 381 + `ui/tests` 76）；M0-2 复核完成并置 ✅ **已关闭**（函数 `7c66428` + 接线 `ea01020`，唯一调用点 `runtime/adapters.failcodes_from_snapshot` 由 `runner` 每帧调用；新增 3 条接线用例：保序去重、未知诊断名不冒充 `UNKNOWN`、对端损坏不抛错）；门禁缺口确认由 `ea01020` 修复 | 审查意见 B1 + M0-2 接线复核 |
 | 2026-12-31 | v1.6 | M1.5 验证轮：基线 **517 passed**（`tests/` 441 + `ui/tests` 76），感知/采集子集 168 passed 无回归；新增 §1.7（分层 AST 扫描推广到 `capture/`、`perception/` + 感知不写世界坐标 + 扫描器自检；指纹空白/非字符串拒绝与归一化可用于分桶；`.gitignore` 四条规则 `git check-ignore` 证据 + 无 >1MB 追踪文件）；新增 `tests/test_layer_boundaries.py`（7）、`tests/test_repo_hygiene.py`（2），强化 `tests/test_m1_persistence.py`（12） | M1.5 验证轮任务单 |
+| 2026-12-31 | v1.7 | M2 离线验证轮：基线 **715 passed**（`tests/` 618 + `ui/tests` 97）；新增 §1.8 M2 离线覆盖矩阵（dispatch 降级三修正 + 烘焙/时序/抢占/拉黑/双跑一致 + 分层扫描扩到 `roadbook`/`skills`/`decision`/`humanize`）；本轮测试侧新增 25 项：`test_m2_hardware_dispatch` +3（并发 400 id 不撞号、正常路径不占降级号、负起点拒绝）、`test_m2_roadbook` +5（指纹/构建时间绑定、空白裁剪、同物理异签名、安全休息点退化分支、标定值小于最小传送距离零边）、`test_m2_skills` +3（三段秒值与帧派生、阶段边界逐毫秒、charge 逐帧非阻塞与可抢占）、`test_m2_decision` +3（同帧安全抢占压过战斗+转场、前置失败 2s/超时 8s 分级 TTL、`StepOutput` 逐帧双跑一致）、`test_layer_boundaries` +11（四层依赖白名单 + 无 IO/时钟/`sleep` + `decision` 禁 `.send()` 且必接线 `emit_command()`）；§0 M2 状态改为 🟡 离线部分通过并列出实机待补项；§1.8 末尾登记 5 条明确覆盖缺口（实机时序、真实地图、烘焙耗时、成功率/落点、真实引擎越界路径） | M2 验证轮任务单 |
 
 维护规则：任何阈值调整必须写进本表并说明“为什么原阈值不成立 + 新阈值的实测依据”。

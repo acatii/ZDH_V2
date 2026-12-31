@@ -878,7 +878,7 @@ data/
 | --- | --- | --- | --- |
 | 0 | `magic` | 8s | 固定 `ZDHTELE1` |
 | 8 | `layout_version` | u32 | 当前 `1`，不匹配即拒绝连接 |
-| 12 | `payload_version` | u32 | 当前 `1`，与摘要 schema 解耦 |
+| 12 | `payload_version` | u32 | 当前 `2`（v2 起新增决策/精力/账单字段，见 §16.3），与布局版本解耦 |
 | 16 | `slot_count` | u32 | 默认 `8`（允许 2~64） |
 | 20 | `slot_size` | u32 | `8 + payload_capacity` |
 | 24 | `payload_capacity` | u32 | 默认 `8192`（允许 256~65536） |
@@ -886,7 +886,7 @@ data/
 | 32 | `write_seq` | u64 | 写端发布计数，仅供诊断 |
 | 40~63 | 保留 | - | 必须置 0 |
 
-每个槽 = `seq:u64` + 负载（UTF-8 JSON：`{"payload_version":1,"summary":{...}}`，右侧补 0）。
+每个槽 = `seq:u64` + 负载（UTF-8 JSON：`{"payload_version":2,"summary":{...}}`，右侧补 0）。
 `seq` 语义：`0` = 从未写；**奇数 = 写端正在写**；偶数 = 稳定帧；读者两次读到的 `seq` 不一致即丢弃该槽。
 
 **零开销落点（UI 侧只有这三条）**
@@ -902,6 +902,41 @@ data/
 - 单文件 `.exe` 打包与 Q9（体积/冷启动）实测；
 - 引擎侧打包端只在本文登记布局，正式实现归 runtime。
 
+### 16.3 M2 只读字段对齐（已交付，`ui/protocol/`）
+
+M2 起遥测摘要新增四个**只读、全部可选**字段，供 Dashboard 状态栏与诊断抽屉消费：
+
+| 字段 | 类型 | 来源（引擎侧） | 缺失/`None` 的界面语义 |
+| --- | --- | --- | --- |
+| `current_edge.edge_id` | `str`（块内必填） | `StepOutput.active_edge_id` | 整块为 `None`：显示「当前无选定边」 |
+| `current_edge.dst_platform` | `int \| None` | `EdgeBook.summary[].dst_platform` | 显示「目标平台未知」，不按平台号猜 |
+| `current_edge.src_platform` | `int \| None` | `EdgeBook.summary[].src_platform` | 同上 |
+| `current_edge.kind` | `str \| None` | `EdgeKind` 值（`walk`/`jump_up`/…） | 显示原值或「未提供」 |
+| `current_edge.geom_key` | `str \| None` | `EdgeSummary.geom_key` | 仅诊断抽屉展示 |
+| `decision.state_tag` | `str \| None` | `StepOutput.state_tag` 原样 | 显示「决策状态未提供」 |
+| `decision.blacklist_target` | `str \| None` | 值班经理拉黑对象（边号/平台） | 无拉黑时为 `None` |
+| `decision.blacklist_ttl_remaining_sec` | `float \| None` | 临时拉黑剩余秒数 | `None` = 无拉黑；`0.0` = 已到期（**两者语义不同，不得合并**） |
+| `energy_remaining_sec` | `float \| None` | 精力周期剩余秒数 | 比例仍用 `energy`；仅用于「1h42m」文字 |
+| `ledger_line` | `str \| None` | `SkillParamLedger.format_one_line()` **原样输出** | 显示「参数账单未提供」；UI 不重新格式化 |
+
+> 运行/休息语义继续由已有字段 `rest_state`（`RestState`）承担，`decision` 块不再重复存一份，避免同一事实两个来源。
+
+**版本与兼容规则（本轮落地）**
+
+| 版本位 | 值 | 规则 |
+| --- | --- | --- |
+| `LAYOUT_VERSION` | 仍为 `1` | 槽几何/头部未变，**不动**（改布局才升） |
+| `PAYLOAD_VERSION` | `1 → 2` | 负载新增上述字段；读端要求**完全相等**，不匹配提示「引擎与界面版本不一致」 |
+| `SUMMARY_SCHEMA_VERSION` | `1 → 2` | 录制/摘要 JSON 版本；v1 数据仍可读（新字段自动为 `None`），更高版本拒绝并提示升级客户端 |
+
+**校验口径（`ui.protocol.snapshot_codec`）**
+
+- 缺字段 → `None`；显式 `null` → `None`；**不补默认值**（例如绝不把 `dst_platform` 补成 `platform_id`）；
+- `edge_id` 必须非空字符串；`src/dst_platform` 必须是 `int`（`bool` 不接受）；
+- `blacklist_ttl_remaining_sec` / `energy_remaining_sec` 必须有限且 `>= 0`（负值只可能来自上游算错）；
+- `ledger_line` 允许 `None`，给了就必须非空字符串；
+- 未知字段一律忽略（向前兼容），未知块类型（如 `current_edge` 给了字符串）直接报错。
+
 ## 17. 变更记录
 
 | 版本 | 日期 | 变更 |
@@ -909,3 +944,4 @@ data/
 | v0.1 | 2026-12-31 | M0 初稿：架构、租约、热更新、Dashboard、5 页签、Overlay、告警、回放、线程预算、待确认问题；并与采集/硬件文档对齐 `L0~L3` 映射、`DIAG?` 字段、`cmd_id` 双空间、DPI 声明 |
 | v0.2 | 2026-12-31 | 回填三项拍板结论：① 双进程架构定稿（§2.1 增加进程归属与单实例约定）；② 站稳判定统一 `abs(vx)/abs(vy) <= 15 px/s` + K=6 帧，M2 再评估放宽至 20（§4.3）；③ `trace.bin` 字段唯一真相源归 `replay_v2`，UI 为只读消费者（§11.1/§11.2）；§15 拆分为「已拍板 / 仍待确认」 |
 | v0.3 | 2026-12-31 | 新增 §16.2：M1 骨架落地清单（协议薄层 / 租约 / 遥测只读消费 / Overlay B 档绘制 Mock）、遥测共享内存 v1 布局与零开销落点；明确本轮不做 Qt 视图、表单、打包与 QPainter 后端 |
+| v0.4 | 2026-12-31 | 新增 §16.3：M2 只读字段对齐（当前边 / 决策状态 / 拉黑 TTL / 精力剩余 / 参数账单一行文本）与校验口径；`PAYLOAD_VERSION 1→2`、`SUMMARY_SCHEMA_VERSION 1→2`（v1 数据仍可读），`LAYOUT_VERSION` 保持 `1`；§16.2 布局表同步 |

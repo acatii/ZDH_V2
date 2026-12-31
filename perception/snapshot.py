@@ -46,10 +46,45 @@ class Reason(str, Enum):
     MISSING_TERRAIN = "missing_terrain"
     LOW_PSR = "low_psr"
     NOT_CALIBRATED = "not_calibrated"
+    CALIB_MISMATCH = "calib_mismatch"
+    MISSING_MODEL = "missing_model"
     BACKEND_ERROR = "backend_error"
     BUDGET_EXCEEDED = "budget_exceeded"
     DISABLED = "disabled"
     WARMING_UP = "warming_up"
+
+
+#: 标定告警码：**必须**与 capture 侧 ``capture.safety.Trigger`` 的取值逐字一致，
+#: 否则同一次"分辨率变了"在两侧会报出两个不同的事件名（UI 无法归并）。
+CALIB_ALERT_CODES = ("resolution_changed", "dpi_mismatch")
+
+
+@dataclass(frozen=True, slots=True)
+class CalibAlert:
+    """标定与实际画面不符的告警（尺寸/DPI 任一不符都要告警，绝不静默降级）。
+
+    ``code`` 只取 :data:`CALIB_ALERT_CODES`；``at`` 为首次命中的单调秒，供 UI 去抖展示。
+    """
+
+    code: str
+    detail: str
+    expected_size: tuple[int, int] = (0, 0)
+    actual_size: tuple[int, int] = (0, 0)
+    expected_dpi: float = 0.0
+    actual_dpi: float = 0.0
+    at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.code not in CALIB_ALERT_CODES:
+            raise ValueError(f"未知标定告警码: {self.code!r}（只允许 {list(CALIB_ALERT_CODES)}）")
+
+
+class PerceptionCalibError(ValueError):
+    """启动期标定拒绝：画面尺寸/DPI 与标定不符时**直接抛**，不带着错误 ROI 硬跑。"""
+
+    def __init__(self, alert: CalibAlert) -> None:
+        super().__init__(f"[{alert.code}] {alert.detail}")
+        self.alert = alert
 
 
 class AnomalyKind:
@@ -250,6 +285,7 @@ class PerceptionSnapshot:
     self_tag: NameTagState | None = None
     mobs: MobView | None = None
     buffs: tuple[BuffSlot, ...] | None = None
+    calib_alert: CalibAlert | None = None
     anomalies: AnomalyFlags = AnomalyFlags()
     reasons: Mapping[str, Reason] = MappingProxyType({})
     degraded: DegradedState = DegradedState()

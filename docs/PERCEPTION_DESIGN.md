@@ -1125,6 +1125,7 @@ def tick(self, now: float) -> PerceptionSnapshot:
 | v0.3 | 2026-12-31 | M1 骨架落地：新增 §14「实现落地与设计偏差记录」（代码目录、实测预算、6 处偏差、素材缺口） |
 | v0.4 | 2026-12-31 | M1.5 小收口：`MobView` 增加 `detections`（屏幕 `bbox`/`anchor_px`）与显式 `source_seq`（§14.5）；修正 `frame.py` 中已过期的 capture 落地描述（补充拍平适配缺口） |
 | v0.5 | 2026-12-31 | 真机素材标定：新增 §15（WingsMS 私服 1280×720 的 ROI/HSV 实测、死亡弹窗模板与哨兵对照、YOLO 权重 CPU/ONNX 实测与选型、未覆盖清单）；标定 JSON 全量替换为实测值并在 §14.2/§14.3/§14.4 回填 |
+| v0.6 | 2026-12-31 | M2 慢线落地：新增 §16（ONNX+ORT-CPU 真实推理装配与坐标口径、标定不符的拒绝/告警口径、Buff 图标配置口）；标定新增 `model` 推理字段、`thresholds.det_min_box_px`、顶层 `buffs`；新增 `tests/test_perception_detector.py` |
 
 ---
 
@@ -1145,7 +1146,7 @@ perception/
   calib/templates/death_modal_winms_1280x720.png   ★真截图截取的死亡弹窗模板（§15.5）
   fast/{hpmp,minimap,nametag,terrain,sentinel,phase}.py
   slow/{backend,detector,buffs,ui_mask,worker}.py
-tests/test_perception_{calib,frame,fast,terrain,slow,hub,budget,realcalib}.py
+tests/test_perception_{calib,frame,fast,terrain,slow,detector,hub,budget,realcalib}.py
 ```
 
 `capture` 已落地为 `capture.frame.CapturedFrame`（`packet` 元信息 + `content_seq/stale/generation`
@@ -1339,5 +1340,110 @@ PSR 充足（`conf=1.0`），方向与"内容右移 ⇒ 相机左移"一致，�
 6. 名字标签 `conf=None`：无字符模板，不编造相似度。
 7. 目标机型（集显笔记本）+ iGPU EP：未实测。
 8. 死亡弹窗模板只覆盖这一套私服 UI（WingsMS V1.34）；换版本/换皮肤必须重取模板并重跑 §15.5 的对照。
+
+---
+
+## 16. M2 落地：真实推理装配、标定告警、Buff 配置口（v0.6）
+
+本轮只动 `perception/`（含 `perception/calib/`）与 `docs/`、`tests/test_perception_*`，
+**未改** `core/` / `capture/` / `world_model/` / `roadbook/` / `skills/` / `decision/`。
+另外只做了一处必要的登记类改动：`tests/test_layer_boundaries.py` 的 `ALLOWED_THIRD_PARTY.perception`
+增加 `onnxruntime`（该表是"新增依赖必须显式登记"的门禁，不登记就无法引入推理运行时）。
+
+### 16.1 推理链路（`slow/backend.py` + `slow/detector.py`）
+
+```
+BGRA 帧视图
+  → 裁 roi.detect_rect（零拷贝切片，不拷贝整帧）
+  → letterbox 到 model.input_size（等比缩放 + pad_value 居中填充，画布预分配复用）
+  → NCHW float32（channel_order 由标定给定；normalize_in_graph=false 时自己 /255）
+  → backend.infer（ORT-CPU，intra_op_threads 来自标定，inter_op=1）
+  → 解码 (1,4+nc,N) / (1,N,4+nc) / 含 objectness 的 (1,5+nc,N)
+  → 置信度过滤 → numpy 贪心 NMS（同一坐标系内做，省一次无谓换算）
+  → 反 letterbox 回客户区像素 → 裁剪到 detect_rect → 最小边长过滤
+  → UI 掩膜剔除（keep_box：中心落在 UI 内或覆盖率超 ui_mask_cover 一律丢）
+  → MobDetection（bbox + anchor_px=(cx,y2)）+ MobEntity（x/y=None, platform_id=-1）
+```
+
+**未产出语义（红线）**：权重文件不存在 ⇒ `Reason.MISSING_MODEL`；运行时缺失/建会话失败/
+输出形状不认识/`infer` 抛错 ⇒ `Reason.BACKEND_ERROR`。以上全部返回 ``(None, Reason)``，
+**绝不返回空检测框**；只有"推理成功且过滤后确实没有框"才是 `MobView(detections=())`。
+
+**坐标口径**：模型坐标 `m` → 客户区 `c = (m - pad) / scale + roi.detect_rect.xy`。
+默认标定（input 640×384、detect_rect 1280×720）下 `scale=0.5`、`pad=(0,12)`，
+`tests/test_perception_detector.py` 把这三个常数钉成断言，实现漂移会立刻炸。
+
+**标定新增字段**（都在 `model` 段，改完必须重算 hash）：
+
+| 字段 | 取值 | 说明 |
+| --- | --- | --- |
+| `intra_op_threads` | 1~64，默认标定 3 | ORT 算子内线程数；实测 6→1 线程慢 2.2×，但吃满核会抢游戏线程 |
+| `pad_value` | 0~255，114 | letterbox 填充色，必须与训练时一致 |
+| `channel_order` | `rgb` / `bgr` | 默认标定取 `rgb`（Ultralytics 训练口径）；**拿到 ONNX 后需复核** |
+| `output_layout` | `auto` / `nc_major` / `n_major` | `auto` 先按"通道维是否等于 4+nc/5+nc"判，再按长短边兜底 |
+| `thresholds.det_min_box_px` | ≥1，默认 12 | 反变换后最小边长，比它小的框视为噪点 |
+
+`OnnxCpuBackend` 支持注入 `session_factory`，因此**没有 onnxruntime 的 CI 也能验证整条链路**
+（解码、坐标换算、NMS、UI 剔除），本轮的 17 条检测器用例全部走这条路。
+
+### 16.2 标定不符：拒绝 + 告警（不再静默降级）
+
+旧行为（M1）是"尺寸不符 → 全字段 `NOT_CALIBRATED`"，等同于静默降级。M2 改成两级：
+
+| 场景 | 入口 | 行为 |
+| --- | --- | --- |
+| 启动期 | `PerceptionHub.ensure_calibrated(frame)` | 尺寸或 DPI 与标定不符 ⇒ 抛 `PerceptionCalibError`（带 `.alert`），**拒绝启动** |
+| 运行中 | `tick(now)` | 首帧命中即清空全部缓存、作废慢线、**本轮不跑任何 reader**，全字段判空 + `Reason.CALIB_MISMATCH`，并在快照 `calib_alert` 上带出告警 |
+| 恢复 | `tick(now)` | 尺寸/DPI 回到标定值后自动恢复（无需人工 `reset()`），缓存重新积累 |
+
+告警结构 `CalibAlert(code, detail, expected_size, actual_size, expected_dpi, actual_dpi, at)`：
+
+- `code="resolution_changed"`：与 `capture.safety.Trigger.RESOLUTION_CHANGED` **逐字一致**，
+  两侧同一次事件能在 UI 上归并；尺寸优先于 DPI（尺寸错时 DPI 已无意义）。
+- `code="dpi_mismatch"`：`abs(actual - expected) > 0.01` 才算换了缩放（系统上报有 ±1% 抖动）。
+- `capture` 侧没有独立 DPI 触发器，因此本侧只保证 `code` 词汇表不与 `Trigger` 冲突；
+  **建议 capture 后续也加 `dpi_mismatch`**，但那是 capture 的改动，本轮不碰。
+
+### 16.3 Buff 图标：只留配置口，不造模板
+
+标定新增顶层 `buffs`：
+
+```json
+"buffs": { "templates": {}, "empty_template": "" }
+```
+
+- `templates`：`icon_id → 相对仓库根路径`，允许为空（默认标定就是空）；
+- `empty_template`：空槽参考图路径，空串表示未提供；
+- `BuffIconCatalog(cfg, root)` 只做登记与存在性检查：`icon_ids` / `missing` /
+  `empty_template_ready` / `ready`，**不做任何匹配**；
+- `SlowLane.latest_buffs()` 的两级原因：空模板缺失 ⇒ `NOT_CALIBRATED`（连"这格是空的"
+  都判定不了），素材到位但匹配未实现 ⇒ `DISABLED`。**任何情况下都返回 `None`，不返回空元组**。
+
+没有为"想象中存在的 buff 图标"编造任何模板文件或阈值；`buff_icon_match_min` 等阈值保持
+标定里的设计值，等真实素材到位再按 §4.3 接匹配。
+
+### 16.4 与 v0.5 的偏差 / 未覆盖（诚实清单）
+
+| # | 偏差或缺口 | 原因 | 影响 |
+| --- | --- | --- | --- |
+| 1 | 仓库里 **没有 ONNX 产物**（`models/` 只有 `best.pt`，且 `models/` 不入库），CI **没有** onnxruntime | 导出/量化需要完整 ultralytics 环境，本轮不在感知侧做 | 默认标定下慢线恒报 `BACKEND_ERROR`：这是**正确行为**，不是故障；上线前必须补 `models/*.onnx` 并装 ORT |
+| 2 | `channel_order="rgb"` 属**推断值**（Ultralytics 训练口径） | 没有 ONNX 就无法实测验证 | 首次接真模型时必须用固定种子帧比对 `.pt` 与 ONNX 的框，若不一致先怀疑通道序 |
+| 3 | 只落地 CPUExecutionProvider；`backend_preference` 里的 openvino/dml 暂未生效 | 集显机未实测（§15.6 第 2 条） | health 里只会出现 `onnx_cpu`；选型结论仍待目标机回填 |
+| 4 | 没有跟踪器：`MobDetection.track_id` 恒 `-1` | 跟踪需要跨帧关联与稳定 id 分配，属独立议题 | world_model 需容忍 `track_id=-1`，不要在短期做 track-based 去重 |
+| 5 | 类别名直接取 `model.classes`，单类模型下恒为 `"mob"` | 与 §15.6 的 `nc=1 / names={0:'mob'}` 一致 | NPC 混淆问题依旧存在（权重问题，不是后处理问题） |
+| 6 | `mob_id` 在**单帧内**从 1 重新编号 | 无跟踪即无跨帧稳定 id，编造会误导下游 | 只保证"同帧内唯一"，跨帧一致性由 world_model 自行建立 |
+| 7 | 集显笔记本上的 15Hz 占用、UI 剔除对召回的影响**未实测** | 无目标机型、无标注集 | 见 §15.7 第 7 条，同一缺口 |
+
+### 16.5 本轮测试增补
+
+| 文件 | 覆盖 |
+| --- | --- |
+| `tests/test_perception_detector.py`（新增 17 例） | letterbox→解码→NMS→反变换 bbox（含 pad 补偿）、归一化/RGB/NCHW 口径、`nc_major`/`n_major`/objectness 三种输出、低置信度/过小框/UI 掩膜剔除、空结果=`detections=()`、推理失败/形状不认识/权重缺失=`(None, Reason)`、`session_factory` 装配与 infer 失败自降级、`detect_rect` 越界不推理 |
+| `tests/test_perception_calib.py` | `model` 四个新字段与 `det_min_box_px` 的取值校验、`buffs` 段必填与类型校验、拼写错误必须炸 |
+| `tests/test_perception_hub.py` | 尺寸不符 → `CALIB_MISMATCH`+`resolution_changed` 告警、DPI 不符 → `dpi_mismatch`、`ensure_calibrated` 启动拒绝、尺寸恢复后自动恢复 |
+| `tests/test_perception_slow.py` | 权重缺失 → `MISSING_MODEL`（槽位恒空）、运行时缺失 → `BACKEND_ERROR`、无 buff 素材 → `NOT_CALIBRATED` |
+
+`python -m pytest tests -q` → **507 passed**（M1.5 基线 441 + 本轮 66 项增补/改写）。
+
 
 

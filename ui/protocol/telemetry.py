@@ -38,7 +38,9 @@ from ui.protocol.snapshot_codec import (
 
 TELEMETRY_MAGIC = b"ZDHTELE1"
 LAYOUT_VERSION = 1
-PAYLOAD_VERSION = 1
+# 负载版本与“内存布局版本”解耦：布局（槽几何/头部）没变就不动 LAYOUT_VERSION。
+# v2：负载新增 current_edge / decision / energy_remaining_sec / ledger_line（全部可选）。
+PAYLOAD_VERSION = 2
 
 DEFAULT_TELEMETRY_NAME = "zdh_v2_telemetry"
 DEFAULT_SLOT_COUNT = 8

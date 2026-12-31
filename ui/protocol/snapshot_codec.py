@@ -9,6 +9,9 @@
 
 语义红线（与 ``core/contracts.py`` 一致）：``MobEntity.x/y`` 为 ``None`` 表示
 “该维度不可信”，本层原样保留 ``None``，**绝不补 0**。
+
+M2 起新增四个只读字段（``current_edge`` / ``decision`` / ``energy_remaining_sec`` /
+``ledger_line``），全部可选：引擎没给就是 ``None``，界面显示「未提供」而不是编造。
 """
 
 from __future__ import annotations
@@ -21,7 +24,8 @@ from typing import Any, Mapping
 from core.contracts import WorldSnapshot
 
 # 摘要 JSON 版本：字段增删 +1；读取端遇到更高版本直接拒绝（不猜解析）。
-SUMMARY_SCHEMA_VERSION = 1
+# v2：新增 current_edge / decision / energy_remaining_sec / ledger_line（全部可选，v1 数据仍可读）。
+SUMMARY_SCHEMA_VERSION = 2
 
 
 class SummaryDecodeError(ValueError):
@@ -119,6 +123,65 @@ class MobMark:
 
 
 @dataclass(frozen=True, slots=True)
+class CurrentEdge:
+    """``EdgeBook`` 当前边（目录面最小集：边号 + 目标平台）。
+
+    数据来源：roadbook 目录面 ``EdgeSummary`` + ``StepOutput.active_edge_id``。
+    所有维度都允许为 ``None``（例如刚起步还没选边、或引擎暂未提供该边细则），
+    ``None`` 表示**未知**，本层不补默认值、不按平台号猜边。
+    """
+
+    edge_id: str
+    dst_platform: int | None = None
+    src_platform: int | None = None
+    kind: str | None = None
+    geom_key: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.edge_id, str) or not self.edge_id:
+            raise SummaryDecodeError(f"current_edge.edge_id 必须是非空字符串，实际 {self.edge_id!r}")
+        for name in ("dst_platform", "src_platform"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise SummaryDecodeError(f"current_edge.{name} 必须是整数或 None，实际 {value!r}")
+        for name in ("kind", "geom_key"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise SummaryDecodeError(f"current_edge.{name} 必须是非空字符串或 None，实际 {value!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionState:
+    """决策层（值班经理）状态：当前行为标签 + 临时拉黑剩余 TTL。
+
+    运行/休息的语义由摘要已有字段 ``rest_state``（精力大周期状态机）承担，
+    这里不重复存一份，避免同一事实两个来源。``state_tag`` 原样照抄引擎
+    ``StepOutput.state_tag``（UI 只显示、不翻译、不判定）。
+    """
+
+    state_tag: str | None = None
+    blacklist_target: str | None = None
+    blacklist_ttl_remaining_sec: float | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("state_tag", "blacklist_target"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise SummaryDecodeError(f"decision.{name} 必须是非空字符串或 None，实际 {value!r}")
+        if self.blacklist_ttl_remaining_sec is not None:
+            _require_non_negative(self.blacklist_ttl_remaining_sec, "decision.blacklist_ttl_remaining_sec")
+            object.__setattr__(
+                self, "blacklist_ttl_remaining_sec", float(self.blacklist_ttl_remaining_sec)
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class WorldSnapshotSummary:
     """``WorldSnapshot`` 的可序列化摘要（只读，跨进程传的就是它）。"""
 
@@ -149,6 +212,15 @@ class WorldSnapshotSummary:
     view_rect: Rect | None = None
     interact_rect: Rect | None = None
     prediction: tuple[float, float] | None = None
+    # ---- M2 只读字段（全部可选：缺失即 None，不编造默认值）----
+    # 当前边：来自 EdgeBook 目录面 + StepOutput.active_edge_id。
+    current_edge: CurrentEdge | None = None
+    # 决策层状态：state_tag + 临时拉黑剩余 TTL。
+    decision: DecisionState | None = None
+    # 精力条剩余秒数（用于状态栏「1h42m」文字；比例仍用 energy）。
+    energy_remaining_sec: float | None = None
+    # SkillParamLedger.format_one_line() 的原样输出，引擎侧生成、UI 只显示与复制。
+    ledger_line: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.snapshot_seq, bool) or not isinstance(self.snapshot_seq, int):
@@ -198,6 +270,18 @@ class WorldSnapshotSummary:
             for value in pair:
                 _require_finite(value, "prediction")
             object.__setattr__(self, "prediction", (float(pair[0]), float(pair[1])))
+        if self.current_edge is not None and not isinstance(self.current_edge, CurrentEdge):
+            raise SummaryDecodeError("current_edge 必须是 CurrentEdge 或 None")
+        if self.decision is not None and not isinstance(self.decision, DecisionState):
+            raise SummaryDecodeError("decision 必须是 DecisionState 或 None")
+        if self.energy_remaining_sec is not None:
+            _require_non_negative(self.energy_remaining_sec, "energy_remaining_sec")
+            object.__setattr__(self, "energy_remaining_sec", float(self.energy_remaining_sec))
+        if self.ledger_line is not None:
+            if not isinstance(self.ledger_line, str) or not self.ledger_line:
+                raise SummaryDecodeError(
+                    f"ledger_line 必须是非空字符串或 None，实际 {self.ledger_line!r}"
+                )
 
     @property
     def unknown_mob_count(self) -> int:
@@ -217,6 +301,13 @@ def _require_unit(value: Any, name: str) -> None:
     _require_finite(value, name)
     if not 0.0 <= float(value) <= 1.0:
         raise SummaryDecodeError(f"{name} 必须在 [0, 1] 之间，实际 {value!r}")
+
+
+def _require_non_negative(value: Any, name: str) -> None:
+    """非负秒数/毫秒类字段：负值只可能来自上游算错（倒计时无负数语义）。"""
+    _require_finite(value, name)
+    if float(value) < 0.0:
+        raise SummaryDecodeError(f"{name} 不得为负，实际 {value!r}")
 
 
 def _as_text(value: Any) -> str:
@@ -252,6 +343,28 @@ def rect_to_dict(rect: Rect | None) -> list[float] | None:
     return [rect.x1, rect.y1, rect.x2, rect.y2]
 
 
+def current_edge_to_dict(edge: CurrentEdge | None) -> dict[str, Any] | None:
+    if edge is None:
+        return None
+    return {
+        "edge_id": edge.edge_id,
+        "dst_platform": edge.dst_platform,
+        "src_platform": edge.src_platform,
+        "kind": edge.kind,
+        "geom_key": edge.geom_key,
+    }
+
+
+def decision_to_dict(decision: DecisionState | None) -> dict[str, Any] | None:
+    if decision is None:
+        return None
+    return {
+        "state_tag": decision.state_tag,
+        "blacklist_target": decision.blacklist_target,
+        "blacklist_ttl_remaining_sec": decision.blacklist_ttl_remaining_sec,
+    }
+
+
 def summary_to_dict(summary: WorldSnapshotSummary) -> dict[str, Any]:
     """摘要 → 可 JSON 化的字典（字段顺序固定，便于录制文件 diff）。"""
     return {
@@ -282,6 +395,10 @@ def summary_to_dict(summary: WorldSnapshotSummary) -> dict[str, Any]:
         "view_rect": rect_to_dict(summary.view_rect),
         "interact_rect": rect_to_dict(summary.interact_rect),
         "prediction": None if summary.prediction is None else list(summary.prediction),
+        "current_edge": current_edge_to_dict(summary.current_edge),
+        "decision": decision_to_dict(summary.decision),
+        "energy_remaining_sec": summary.energy_remaining_sec,
+        "ledger_line": summary.ledger_line,
     }
 
 
@@ -358,6 +475,10 @@ def summary_from_dict(data: Mapping[str, Any]) -> WorldSnapshotSummary:
         view_rect=_rect_from(data.get("view_rect"), "view_rect"),
         interact_rect=_rect_from(data.get("interact_rect"), "interact_rect"),
         prediction=_prediction_from(data.get("prediction")),
+        current_edge=_current_edge_from(data.get("current_edge")),
+        decision=_decision_from(data.get("decision")),
+        energy_remaining_sec=data.get("energy_remaining_sec"),
+        ledger_line=data.get("ledger_line"),
     )
 
 
@@ -410,6 +531,34 @@ def _prediction_from(raw: Any) -> tuple[float, float] | None:
     return (float(raw[0]), float(raw[1]))
 
 
+def _current_edge_from(raw: Any) -> CurrentEdge | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise SummaryDecodeError(f"current_edge 必须是对象或 null，实际 {type(raw).__name__}")
+    if "edge_id" not in raw:
+        raise SummaryDecodeError("current_edge 缺少 edge_id（没有边号就无法指认是哪条边）")
+    return CurrentEdge(
+        edge_id=raw["edge_id"],
+        dst_platform=raw.get("dst_platform"),
+        src_platform=raw.get("src_platform"),
+        kind=raw.get("kind"),
+        geom_key=raw.get("geom_key"),
+    )
+
+
+def _decision_from(raw: Any) -> DecisionState | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise SummaryDecodeError(f"decision 必须是对象或 null，实际 {type(raw).__name__}")
+    return DecisionState(
+        state_tag=raw.get("state_tag"),
+        blacklist_target=raw.get("blacklist_target"),
+        blacklist_ttl_remaining_sec=raw.get("blacklist_ttl_remaining_sec"),
+    )
+
+
 # --------------------------------------------------------------------------------------
 # 从契约快照适配（引擎打包端 / Mock 录制端共用）
 # --------------------------------------------------------------------------------------
@@ -420,12 +569,21 @@ def from_world_snapshot(
     *,
     view_rect: Rect | None = None,
     interact_rect: Rect | None = None,
+    current_edge: CurrentEdge | None = None,
+    decision: DecisionState | None = None,
+    energy_remaining_sec: float | None = None,
+    ledger_line: str | None = None,
 ) -> WorldSnapshotSummary:
     """``core.contracts.WorldSnapshot`` → 摘要。
 
     ``view_rect`` / ``interact_rect`` 由调用方传入（感知的 VR 推断结果），
     因为契约层目前只有 ``vr_clamped_x/y``，没有整块 VR 矩形——
     这里**不根据夹紧点反推矩形**，缺就传 ``None``，让绘制层显式降级。
+
+    M2 的四个只读字段同理全部由调用方（引擎打包端）传入：
+    ``current_edge`` 取自路书目录面 + ``StepOutput.active_edge_id``，
+    ``decision`` 取自值班经理，``ledger_line`` 必须是
+    ``SkillParamLedger.format_one_line()`` 的原样输出（本层不再重新格式化，避免两份实现分叉）。
     """
     if not isinstance(snapshot, WorldSnapshot):
         raise TypeError(f"from_world_snapshot 只接受 WorldSnapshot，实际 {type(snapshot).__name__}")
@@ -472,6 +630,10 @@ def from_world_snapshot(
             if snapshot.prediction is None
             else (snapshot.prediction.predicted_x, snapshot.prediction.predicted_y)
         ),
+        current_edge=current_edge,
+        decision=decision,
+        energy_remaining_sec=energy_remaining_sec,
+        ledger_line=ledger_line,
     )
 
 
@@ -480,9 +642,13 @@ __all__ = [
     "SummaryDecodeError",
     "Rect",
     "MobMark",
+    "CurrentEdge",
+    "DecisionState",
     "WorldSnapshotSummary",
     "mob_to_dict",
     "rect_to_dict",
+    "current_edge_to_dict",
+    "decision_to_dict",
     "summary_to_dict",
     "summary_to_json",
     "summary_from_dict",

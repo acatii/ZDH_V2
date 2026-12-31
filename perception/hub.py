@@ -30,7 +30,9 @@ from perception.frame import FrameLike, frame_captured_at, to_bgra_view
 from perception.snapshot import (
     AnomalyFlags,
     AnomalyKind,
+    CalibAlert,
     DegradedState,
+    PerceptionCalibError,
     PerceptionHealth,
     PerceptionSnapshot,
     Reason,
@@ -46,6 +48,8 @@ _DEGRADE_REASON = "fast_budget_exceeded"
 #: 每阶段的前若干次采样不计入预算判死：OpenCV / FFT 首次调用含一次性初始化开销，
 #: 把首帧尖峰当成"超预算"会让每次冷启动都白丢一帧数据。
 _WARMUP_SAMPLES = 2
+#: DPI 容差：系统 DPI 缩放上报值会有 ±1% 的抖动（123/120 之类），超过它才算"换了 DPI"。
+_DPI_EPS = 0.01
 
 
 class PerceptionHub:
@@ -86,6 +90,7 @@ class PerceptionHub:
         self._last_content_seq = -1
         self._last_captured_at: float | None = None
         self._cached: PerceptionSnapshot | None = None
+        self._calib_reject = False
         self._anomalies = AnomalyFlags()
         self._death_evidence = False
         self._cam_hint: tuple[float, float] | None = None
@@ -113,6 +118,7 @@ class PerceptionHub:
         self._last_content_seq = -1
         self._last_captured_at = None
         self._cached = None
+        self._calib_reject = False
         self._anomalies = AnomalyFlags()
         self._death_evidence = False
         self._cam_hint = None
@@ -137,6 +143,21 @@ class PerceptionHub:
         if generation != self._generation:
             self._invalidate_caches(generation)
 
+        alert = self._calib_alert(frame, at=now)
+        if alert is not None:
+            # 分辨率/DPI 与标定不符：所有基于 ROI 的字段都不可信（设计 §12 风险 1），
+            # 这一轮**不跑任何 reader**，全字段判空 + 明确告警（绝不静默降级）
+            self._enter_calib_reject()
+            snapshot = self._empty_snapshot(
+                now, Reason.CALIB_MISMATCH, captured_at=captured_at, calib_alert=alert
+            )
+            self._cached = snapshot
+            return snapshot
+        if self._calib_reject:
+            # 尺寸/DPI 恢复：自动回到正常流程（无需人工 reset）
+            self._calib_reject = False
+            self._cached = None
+
         content_seq = int(getattr(frame, "content_seq", -1))
         if bool(getattr(frame, "stale", False)) and content_seq == self._last_content_seq and self._cached:
             # 复用帧：结论沿用（相机静止时 DXGI 会持续复用同一帧），年龄如实增长
@@ -149,13 +170,17 @@ class PerceptionHub:
         except ValueError:
             return self._empty_snapshot(now, Reason.FRAME_TORN, captured_at=captured_at)
 
-        if self._calib_mismatch(frame):
-            # 分辨率/DPI 与标定不符：所有基于 ROI 的字段都不可信（设计 §12 风险 1）
-            snapshot = self._empty_snapshot(now, Reason.NOT_CALIBRATED, captured_at=captured_at)
-            self._cached = snapshot
-            return snapshot
-
         return self._assemble(now, frame, view, captured_at)
+
+    def ensure_calibrated(self, frame: FrameLike) -> None:
+        """启动期守卫：画面尺寸/DPI 与标定不符**直接拒绝启动**（抛 ``PerceptionCalibError``）。
+
+        与 ``capture.safety`` 的分工：capture 负责"运行时发现分辨率变了就软暂停"，
+        感知负责"一开始就不允许带着错的 ROI 硬跑"——两边都不许静默降级。
+        """
+        alert = self._calib_alert(frame, at=0.0)
+        if alert is not None:
+            raise PerceptionCalibError(alert)
 
     def failcodes(self) -> tuple:
         """当前异常位对应的 ``FailCode``（对外报障的唯一合法词汇表）。"""
@@ -337,12 +362,20 @@ class PerceptionHub:
             )
         return self._empty_snapshot(now, Reason.NO_FRAME, captured_at=self._last_captured_at or 0.0)
 
-    def _empty_snapshot(self, now: float, reason: Reason, *, captured_at: float) -> PerceptionSnapshot:
+    def _empty_snapshot(
+        self,
+        now: float,
+        reason: Reason,
+        *,
+        captured_at: float,
+        calib_alert: CalibAlert | None = None,
+    ) -> PerceptionSnapshot:
         degraded = self._governor.observe(now, bad=False, reason=None)
         return PerceptionSnapshot(
             seq=self._seq,
             captured_at=captured_at,
             now=now,
+            calib_alert=calib_alert,
             anomalies=self._anomalies,
             reasons={key: reason for key in FIELD_KEYS},
             degraded=degraded,
@@ -393,11 +426,58 @@ class PerceptionHub:
         if self._slow is not None and hasattr(self._slow, "invalidate"):
             self._slow.invalidate()
 
-    def _calib_mismatch(self, frame: FrameLike) -> bool:
-        return (
-            int(getattr(frame, "width", -1)) != self._calib.capture.client_w
-            or int(getattr(frame, "height", -1)) != self._calib.capture.client_h
-        )
+    def _calib_alert(self, frame: FrameLike, *, at: float) -> CalibAlert | None:
+        """帧的尺寸/DPI 与标定是否一致；不一致时返回告警（``code`` 对齐 capture 词汇表）。
+
+        尺寸优先于 DPI：尺寸变了 DPI 的影响已经没有意义，先修最致命的那一条。
+        """
+        expected_w = int(self._calib.capture.client_w)
+        expected_h = int(self._calib.capture.client_h)
+        actual_w = int(getattr(frame, "width", -1))
+        actual_h = int(getattr(frame, "height", -1))
+        expected_dpi = float(self._calib.capture.dpi_scale)
+        raw_dpi = getattr(frame, "dpi_scale", None)
+        actual_dpi = float(raw_dpi) if isinstance(raw_dpi, (int, float)) and not isinstance(raw_dpi, bool) else 0.0
+        if actual_w != expected_w or actual_h != expected_h:
+            return CalibAlert(
+                code="resolution_changed",
+                detail=(
+                    f"画面尺寸 {actual_w}x{actual_h} 与标定 {expected_w}x{expected_h} 不符："
+                    f"全部 ROI 坐标失效，已停止读取并告警（请按当前分辨率重新标定）"
+                ),
+                expected_size=(expected_w, expected_h),
+                actual_size=(actual_w, actual_h),
+                expected_dpi=expected_dpi,
+                actual_dpi=actual_dpi,
+                at=float(at),
+            )
+        if actual_dpi > 0.0 and abs(actual_dpi - expected_dpi) > _DPI_EPS:
+            return CalibAlert(
+                code="dpi_mismatch",
+                detail=(
+                    f"DPI 缩放 {actual_dpi:.2f} 与标定 {expected_dpi:.2f} 不符："
+                    f"像素坐标会被系统缩放，已停止读取并告警（请恢复系统缩放或重新标定）"
+                ),
+                expected_size=(expected_w, expected_h),
+                actual_size=(actual_w, actual_h),
+                expected_dpi=expected_dpi,
+                actual_dpi=actual_dpi,
+                at=float(at),
+            )
+        return None
+
+    def _enter_calib_reject(self) -> None:
+        """进入"标定不符"状态：清空全部缓存并作废慢线，避免旧结论被继续消费。
+
+        ``_last_captured_at`` 刻意保留：它只用于"采集是否卡死"的判定，与坐标系无关，
+        清掉会让后续没帧时失去 ``CAPTURE_STALLED`` 证据。
+        """
+        if self._calib_reject:
+            return
+        last_captured_at = self._last_captured_at
+        self.reset()
+        self._last_captured_at = last_captured_at
+        self._calib_reject = True
 
     def _health(self, degraded: DegradedState) -> PerceptionHealth:
         backend = "none"

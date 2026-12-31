@@ -20,6 +20,7 @@ import numpy as np
 from core.slots import LatestSlot
 from perception.calib.loader import Calib
 from perception.frame import FrameLike, frame_captured_at, to_bgra_view
+from perception.slow.buffs import BuffIconCatalog
 from perception.slow.detector import MobDetector
 from perception.snapshot import MobView, Reason
 
@@ -50,6 +51,7 @@ class SlowLane:
         "_get_frame",
         "_rate",
         "_detector",
+        "_buff_catalog",
         "_slot",
         "_clock",
         "_thread",
@@ -74,6 +76,7 @@ class SlowLane:
         self._get_frame = frame_getter
         self._rate = float(min(MAX_RATE_HZ, max(MIN_RATE_HZ, rate_hz)))
         self._detector = detector if detector is not None else MobDetector(calib)
+        self._buff_catalog = BuffIconCatalog(calib.buffs)
         self._slot: LatestSlot[MobView] = LatestSlot(slot_name)
         self._clock = clock if clock is not None else time.perf_counter
         self._thread: threading.Thread | None = None
@@ -112,7 +115,13 @@ class SlowLane:
         return self._slot.get()
 
     def latest_buffs(self) -> tuple[tuple | None, Reason | None]:
-        """Buff 结果（M1 未接图标模板，如实上报不可用）。"""
+        """Buff 结果：M2 只做了素材登记，**从不返回空元组冒充"没有 buff"**。
+
+        - 空槽模板都没有 ⇒ ``NOT_CALIBRATED``（连"这一格是空的"都判定不了）；
+        - 素材到位但匹配算法未落地 ⇒ ``DISABLED``。
+        """
+        if not self._buff_catalog.empty_template_ready:
+            return None, Reason.NOT_CALIBRATED
         return None, Reason.DISABLED
 
     @property

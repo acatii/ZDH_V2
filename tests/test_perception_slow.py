@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 
 import numpy as np
@@ -126,20 +127,36 @@ def test_ui_mask_and_box_filter(calib: Calib) -> None:
 # ---------------------------------------------------------------------- 后端与检测器
 
 
-def test_null_backend_is_not_ready(calib: Calib) -> None:
-    backend = create_backend(calib.model)
+def test_null_backend_reports_missing_model(calib: Calib, tmp_path) -> None:
+    """权重缺失：``MISSING_MODEL`` + ``ready=False``，``infer`` 恒 ``None``（绝不返回空检测框）。"""
+    cfg = dataclasses.replace(calib.model, path="models/__no_such_model__.onnx")
+    backend = create_backend(cfg, root=tmp_path)
     assert isinstance(backend, NullBackend)
     assert backend.ready is False
-    assert backend.reason is Reason.DISABLED
+    assert backend.reason is Reason.MISSING_MODEL
     assert backend.infer(np.zeros((1, 3, 8, 8), dtype=np.float32)) is None
 
 
-def test_mob_detector_placeholder_reports_reason(calib: Calib) -> None:
+def test_null_backend_keeps_explicit_reason() -> None:
+    backend = NullBackend((640, 384), reason=Reason.DISABLED)
+    assert backend.ready is False and backend.reason is Reason.DISABLED
+    assert backend.infer(np.zeros((1, 3, 8, 8), dtype=np.float32)) is None
+
+
+def test_create_backend_is_not_ready_without_runtime(calib: Calib) -> None:
+    """权重存在但运行时/权重格式不可用：必须 ``ready=False`` 并说明原因，不许假装能跑。"""
+    backend = create_backend(calib.model)
+    assert backend.ready is False
+    assert backend.reason in (Reason.BACKEND_ERROR, Reason.MISSING_MODEL)
+    assert backend.infer(np.zeros((1, 3, 8, 8), dtype=np.float32)) is None
+
+
+def test_mob_detector_without_backend_reports_reason(calib: Calib) -> None:
     detector = MobDetector(calib)
     frame = build_scene(calib, captured_at=1.0)
     view = to_bgra_view(frame)
     mob_view, reason = detector.detect(view, source_seq=1, captured_at=1.0, now=1.001)
-    assert mob_view is None and reason is Reason.DISABLED
+    assert mob_view is None and reason in (Reason.BACKEND_ERROR, Reason.MISSING_MODEL)
 
 
 def test_mob_entity_never_carries_world_coordinates() -> None:
@@ -227,9 +244,11 @@ def test_slow_lane_without_model_never_publishes(calib: Calib) -> None:
         while lane.stats().runs == 0 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert lane.latest() is None
-        assert lane.reason is Reason.DISABLED
+        # 权重在但运行时不可用 ⇒ BACKEND_ERROR；权重缺失 ⇒ MISSING_MODEL（都必须是"未产出"）
+        assert lane.reason in (Reason.BACKEND_ERROR, Reason.MISSING_MODEL)
         buffs, buff_reason = lane.latest_buffs()
-        assert buffs is None and buff_reason is Reason.DISABLED
+        # 默认标定里没有 buff 素材：连"这一格是空的"都判定不了 ⇒ NOT_CALIBRATED
+        assert buffs is None and buff_reason is Reason.NOT_CALIBRATED
     finally:
         lane.stop(timeout=1.0)
     assert lane.stats().runs > 0

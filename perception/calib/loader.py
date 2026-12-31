@@ -17,6 +17,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping
 
 SCHEMA_VERSION = "perception.calib/1"
@@ -38,6 +39,10 @@ _BORDER_MODES = ("auto", "manual")
 _SLOT_ORDERS = ("ltr", "rtl")
 _BACKENDS = ("openvino", "dml", "cpu")
 _WINDOW_MODES = ("windowed", "borderless")
+#: 送进模型的通道顺序（训练时用 rgb 导出的 ONNX 必须给 rgb，否则颜色全反、召回骤降）。
+_CHANNEL_ORDERS = ("bgr", "rgb")
+#: YOLO 输出张量布局：``auto`` 按维度大小推断，否则强按指定布局解。
+_OUTPUT_LAYOUTS = ("auto", "nc_major", "n_major")
 
 
 class CalibError(ValueError):
@@ -209,6 +214,8 @@ class Thresholds:
 
     det_conf: float
     nms_iou: float
+    #: 反变换回客户区像素后的最小边长（px）：小到只有几像素的框必然是 UI 噪点/特效残渣。
+    det_min_box_px: int
     ui_mask_iou: float
     ui_mask_cover: float
     buff_icon_match_min: float
@@ -278,11 +285,37 @@ class TerrainCfg:
 
 @dataclass(frozen=True, slots=True)
 class ModelCfg:
+    """模型与推理参数；``path`` 相对仓库根（缺失即"未产出"，绝不返回空检测框）。
+
+    ``intra_op_threads``：ORT 的算子内并行线程数。实测 6 线程 → 1 线程慢 2.2×，
+    但集显笔记本上把 6 核吃满会抢游戏线程，因此必须显式配置而不是交给 ORT 默认值。
+    """
+
     path: str
     input_size: tuple[int, int]
     classes: tuple[str, ...]
     normalize_in_graph: bool
     backend_preference: tuple[str, ...]
+    intra_op_threads: int
+    pad_value: int
+    channel_order: str
+    output_layout: str
+
+
+@dataclass(frozen=True, slots=True)
+class BuffsCfg:
+    """Buff 图标素材**配置口**（M2 只登记素材是否存在，不做匹配）。
+
+    ``templates``：``icon_id -> 模板 PNG 相对路径``，允许为空（= 还没素材）；
+    ``empty_template``：空槽参考图路径，空串表示未提供。
+    没有素材时任何调用都必须报"未产出"，**不允许为没有的图标编造模板**。
+    """
+
+    templates: Mapping[str, str]
+    empty_template: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "templates", MappingProxyType(dict(self.templates)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +334,7 @@ class Calib:
     thresholds: Thresholds
     terrain: TerrainCfg
     model: ModelCfg
+    buffs: BuffsCfg
     hash: str
 
 
@@ -618,6 +652,7 @@ def _parse_hsv_cfg(raw: Any) -> HsvCfg:
 _THRESHOLD_SPEC: Mapping[str, tuple[str, float | None, float | None]] = {
     "det_conf": ("f", 0.0, 1.0),
     "nms_iou": ("f", 0.0, 1.0),
+    "det_min_box_px": ("i", 1, None),
     "ui_mask_iou": ("f", 0.0, 1.0),
     "ui_mask_cover": ("f", 0.0, 1.0),
     "buff_icon_match_min": ("f", 0.0, 1.0),
@@ -720,7 +755,17 @@ def _parse_model(raw: Any) -> ModelCfg:
     _keys(
         raw,
         path,
-        required=("path", "input_size", "classes", "normalize_in_graph", "backend_preference"),
+        required=(
+            "path",
+            "input_size",
+            "classes",
+            "normalize_in_graph",
+            "backend_preference",
+            "intra_op_threads",
+            "pad_value",
+            "channel_order",
+            "output_layout",
+        ),
     )
     size = _int_pair(raw, "input_size", path)
     if size[0] % 32 or size[1] % 32:
@@ -740,7 +785,28 @@ def _parse_model(raw: Any) -> ModelCfg:
         classes=tuple(classes),
         normalize_in_graph=_bool(raw, "normalize_in_graph", path),
         backend_preference=tuple(prefs),
+        intra_op_threads=_int(raw, "intra_op_threads", path, 1, 64),
+        pad_value=_int(raw, "pad_value", path, 0, 255),
+        channel_order=_str(raw, "channel_order", path, _CHANNEL_ORDERS),
+        output_layout=_str(raw, "output_layout", path, _OUTPUT_LAYOUTS),
     )
+
+
+def _parse_buffs(raw: Any) -> BuffsCfg:
+    """Buff 图标配置口：只登记路径，**不校验文件存在**（缺失由 ``BuffIconCatalog`` 如实上报）。"""
+    path = "buffs"
+    _keys(raw, path, required=("templates", "empty_template"))
+    templates = raw["templates"]
+    if not isinstance(templates, Mapping):
+        raise CalibError(f"{path}.templates 必须是 JSON 对象（icon_id → 相对路径），实际 {type(templates).__name__}")
+    cleaned: dict[str, str] = {}
+    for icon_id, rel_path in templates.items():
+        if not isinstance(icon_id, str) or not icon_id:
+            raise CalibError(f"{path}.templates 的键必须是非空字符串，实际 {icon_id!r}")
+        if not isinstance(rel_path, str) or not rel_path:
+            raise CalibError(f"{path}.templates.{icon_id} 必须是非空字符串路径，实际 {rel_path!r}")
+        cleaned[icon_id] = rel_path
+    return BuffsCfg(templates=cleaned, empty_template=_str(raw, "empty_template", path))
 
 
 def _validate_roi_inside(rect: Any, client_w: int, client_h: int, path: str) -> None:
@@ -815,6 +881,7 @@ def parse_calib(payload: Mapping[str, Any], *, verify_hash: bool = True) -> Cali
             "thresholds",
             "terrain",
             "model",
+            "buffs",
             "hash",
         ),
     )
@@ -841,6 +908,7 @@ def parse_calib(payload: Mapping[str, Any], *, verify_hash: bool = True) -> Cali
         thresholds=_parse_thresholds(payload["thresholds"]),
         terrain=_parse_terrain(payload["terrain"]),
         model=_parse_model(payload["model"]),
+        buffs=_parse_buffs(payload["buffs"]),
         hash=declared,
     )
     _cross_check(calib)

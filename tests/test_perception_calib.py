@@ -13,6 +13,7 @@ import pytest
 from perception.calib.loader import (
     DEFAULT_CALIB_PATH,
     SCHEMA_VERSION,
+    BuffsCfg,
     Calib,
     CalibError,
     compute_hash,
@@ -135,3 +136,58 @@ def test_threshold_must_be_finite() -> None:
 def test_missing_calib_file_reports_error() -> None:
     with pytest.raises(CalibError, match="不存在"):
         load_calib(DEFAULT_CALIB_PATH.parent / "no_such_calib.json")
+
+
+# ---------------------------------------------------------------------- M2 新增字段
+
+
+def test_model_inference_fields_are_explicit(calib: Calib) -> None:
+    """推理参数必须来自标定，不允许代码里出现隐形默认值。"""
+    model = calib.model
+    assert model.intra_op_threads >= 1
+    assert 0 <= model.pad_value <= 255
+    assert model.channel_order in ("bgr", "rgb")
+    assert model.output_layout in ("auto", "nc_major", "n_major")
+    assert calib.thresholds.det_min_box_px >= 1
+
+
+def test_buffs_config_port_can_be_empty(calib: Calib) -> None:
+    """没有素材是合法状态：只登记配置口，绝不编造模板路径。"""
+    assert isinstance(calib.buffs, BuffsCfg)
+    assert dict(calib.buffs.templates) == {}
+    assert calib.buffs.empty_template == ""
+
+
+def test_channel_order_typo_rejected() -> None:
+    raw = copy.deepcopy(_raw())
+    raw["model"]["channel_order"] = "rbg"
+    with pytest.raises(CalibError, match="channel_order"):
+        parse_calib(raw, verify_hash=False)
+
+
+def test_output_layout_typo_rejected() -> None:
+    raw = copy.deepcopy(_raw())
+    raw["model"]["output_layout"] = "nchw"
+    with pytest.raises(CalibError, match="output_layout"):
+        parse_calib(raw, verify_hash=False)
+
+
+def test_buffs_templates_must_be_mapping() -> None:
+    raw = copy.deepcopy(_raw())
+    raw["buffs"]["templates"] = ["snail.png"]
+    with pytest.raises(CalibError, match="templates"):
+        parse_calib(raw, verify_hash=False)
+
+
+def test_det_min_box_px_must_be_positive() -> None:
+    raw = copy.deepcopy(_raw())
+    raw["thresholds"]["det_min_box_px"] = 0
+    with pytest.raises(CalibError, match="det_min_box_px"):
+        parse_calib(raw, verify_hash=False)
+
+
+def test_buffs_section_is_required() -> None:
+    raw = copy.deepcopy(_raw())
+    del raw["buffs"]
+    with pytest.raises(CalibError, match="缺少必需字段"):
+        parse_calib(raw, verify_hash=False)

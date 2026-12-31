@@ -296,3 +296,46 @@ jump_across  →  jump_across|gap=<16px 桶>|dy=<64px 桶>
 | bbox → anchor 换算归属（M1.5 裁定） | **归 `world_model`**：`perception` 只出屏幕系 `bbox + cls + conf + 时戳`；`MobEntity.x/y`（世界系）由 `world_model` 用自身定位结果换算，`anchor` 取**脚底中心**；`core` 不参与换算，`perception` 不计算世界坐标 | 世界坐标只能有一个写入口（铁律三）。感知若同时给世界坐标，就会与 `world_model` 的位姿形成第二真相源，离线回放立刻分叉 |
 | `ReplayRecord.physics_signature` 空值（M1.5 裁定） | **保持必填 `str`**，`__post_init__` 拒绝空串/纯空白（不改成 `str | None`，避免字段变更触发升版）；物理未接线时在 `runtime.persistence` 入口跳过 `replay_v2` 落盘并记 `skip_reason="unwired_physics"` | 空指纹样本既不能归桶也不能复现，落盘即污染长期库；在入口拒绝比在契约里“允许空值”便宜且不留后门 |
 | `MobEntity.x/y` 可空（T5 拍板） | **已采纳**：改为 `float \| None`，`None`＝该维度不可信 | 半个坐标算出的落点比“没有坐标”更危险；下游忘判空会在算术处立刻 `TypeError`，不允许静默降级 |
+
+## 15. M2 落地说明（路书 / 技能 / 决策 / 拟人化）
+
+| 模块 | 文件 | 关键约定 |
+|------|------|----------|
+| 静态地图 | `roadbook/static_map.py` | 由 `drafts/` 迁入（消费方是 roadbook，格式必须跟着消费方走）；纯数据 + 显式读写 |
+| 运动学 | `roadbook/kinematics.py` | 窗口/滞空的唯一公式来源；`airtime_for_dy()` 取**下落分支根**，够不着返回 `None`（禁止夹取） |
+| 烘焙 | `roadbook/baker.py` | `walk` 用“交界点 ± 8px 过渡窗”；`jump_up` 需高差 ≤ 最大跳高（555²/4000 ≈ 77px）；`jump_across` 需 `reach ≥ gap + 8px`；`drop_down` 超时下限为 `DROP_TOTAL_SEC`；`teleport` 仅在 `teleport_dist` 已标定时生成 |
+| 选边 | `roadbook/router.py` | 目录面上的 Dijkstra；代价 `timeout_sec × (1 + 敏感度)`；同代价按 `edge_id` 稳定出堆（可复现） |
+| 技能 | `skills/{base,motion,attack,engine}.py` | 技能只产 `SkillIntent`，**不造 `ShellCommand`**；时间全部取 `captured_at`；`drop_down` 时序起点＝**进入起跳窗口那一帧**（不是受理帧），空中锁定在**受理侧**拒绝而不排队 |
+| 决策 | `decision/{energy,blacklist,tree,manager}.py` | 优先级链：生存抢占 → 精力 → 战斗 → 转场 → 待命；**唯一出口** `emit_command()`；通过 `SkillEnginePort` / `IntentView` 结构协议与技能交互（不 import `skills` 实现） |
+| 拟人化 | `humanize/modifier.py` | 只抖 `pulses`：`delay_ms` 只增、`hold_ms` 只减（单调不提速，保持时长有硬下限）；安全路径原样透传且**不消耗随机数** |
+
+新增时间常量（`config/timing.py`，导入即自检）：`KEY_TAP_MS=40`、`COMBO_STEP_GAP_MS=140`。
+
+### 15.1 结论：真实路径不存在「guard 越界意图」的构造点
+
+**真实技能/决策路径不可能产出 `max_hold_guard_ms` 越界的 `ShellCommand`**，四级约束按顺序兜住：
+
+1. **唯一数值出口在 `skills/attack.py`**：全仓只有 `hold` / `charge` 两种语义会申请非零 guard，
+   且一律经 `hardware_shell.guard.plan_hold_guard()` 计算——需求超过 `CHARGE_GUARD_CEIL_MS` 时该函数
+   **抛 `HoldGuardError` 而不是夹取**，技能随即结束为 `PRECONDITION_FAILED`（`resume_hint` 明确要求拆段）；
+   返回值的上界恒为 `≤ CHARGE_GUARD_CEIL_MS`（且 `≤ FW_KEY_HARD_MAX_MS`）。
+2. **`motion.py` 的四类动作技能从不填 guard、从不声明豁免**（`max_hold_guard_ms=0`、`hold_exempt_keys=()`），
+   `walk/jump/climb/drop` 物理上不产生蓄力语义。
+3. **`SkillIntent` 构造期强制结构不变量**：`hold_exempt_keys ⊆ charge_keys ⊆ desired_holds`、
+   豁免非空 ⇒ `guard > 0`、`guard ≥ 0`；因此“无守卫的豁免”在技能侧就构造不出来。
+   （注意：`SkillIntent` **刻意不校验数值上界**——上界属于 `config.timing` 的数值口径，
+   在 `core/skills` 里再存一份就成了第二真相源，一旦两处漂移反而会漏判。）
+4. **`decision/manager.py` 只做字段搬运**：把 `intent.max_hold_guard_ms` 原样写进 `ShellCommand`，
+   没有任何加法/乘法/默认值补全，因此不会“算出”越界值。
+
+最后 `hardware_shell.dispatch.emit_command()` 的 `validate_hold_guard()` 仍是**唯一的硬闸**：
+`0 < guard ≤ CHARGE_GUARD_CEIL_MS` 不满足即丢弃原指令、改发 `release_all`。假引擎用例
+（`tests/test_m2_decision.py::test_guard_overflow_is_degraded_not_retried`）覆盖的是**这道闸本身的
+失效路径**，而不是“真实技能会越界”——即：闸必须能兜住任何未来新增的、绕过第 1～3 条约束的构造点。
+若将来新增技能直接手写 guard，本结论失效，必须同时更新本节与该用例。
+
+M2 明确未做的部分（写在这里防止误解）：
+1. `teleport` 没有原子技能实现（`teleport_dist` 未标定，`make_motion_skill()` 显式拒绝）；
+2. `StepOutput.ledger` 仍为 `None`（参数账单要等 M4 的 prior/residual 数据，当前不虚构数值）；
+3. `drop_down` / `walk` / `teleport` 的 `geom_key` 使用本地编码（`drop_down|dy=…`、`walk|w=…`），
+   `memory/geom_bucket.py` 只登记了三类动作键，统一口径列为 M3 债务。

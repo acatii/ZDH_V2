@@ -15,6 +15,12 @@
 4. **目标消失（``TARGET_GONE``）不进降级链**：换后端采不到同一个目标，重建/降级纯属浪费，
    且会把整条链打死落到 L2（一次掉线就要人工复位）。因此目标消失只做三件事：
    抬 ``TARGET_GONE``（L1 软暂停）→ 作废旧帧与旧几何 → 等目标回来后强制重建一次。
+
+标定守卫（M2 新增，见 ``capture/calibration.py``）：
+5. **启动期**：第一帧与标定几何（尺寸 / DPI）不符 → 直接拒绝启动（抛 ``CalibrationMismatch``），
+   绝不"先跑起来再说"；
+6. **运行期**：帧几何与标定不符 → 抬 ``RESOLUTION_CHANGED``（L1，首个动作 ``RELEASE_ALL``）并
+   **锁存**：只要画面没回到标定几何（或用户没显式 ``recalibrate()``），就不允许自动恢复。
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from core.contracts import FramePacket
 from core.slots import LatestSlot
 
 import capture.win32 as w32
+from capture.calibration import CalibrationMismatch, ExpectedGeometry
 from capture.config import CaptureConfig
 from capture.frame import (
     BYTES_PER_PIXEL,
@@ -107,6 +114,11 @@ class CaptureSnapshot:
     triggers: tuple[Trigger, ...]
     safety: SafetySnapshot
     target_present: bool = True
+    calibration_ok: bool = True
+    """当前帧是否与标定几何一致（未声明标定时恒 True）。"""
+
+    calibration_detail: str = ""
+    """不一致时的可读原因（与 `CalibrationMismatch` 文案一致），一致时为空串。"""
 
     @property
     def paused(self) -> bool:
@@ -161,6 +173,14 @@ class CaptureCore:
         self._target_missing = False
         self._target_authoritative = False
         self._next_target_poll_at = now
+        # ---- 标定几何守卫（尺寸 / DPI）----
+        self._expected = ExpectedGeometry(
+            width=int(cfg.expected_client_width),
+            height=int(cfg.expected_client_height),
+            dpi_scale=float(cfg.expected_dpi_scale),
+            dpi_tolerance=float(cfg.dpi_tolerance),
+        )
+        self._calib_mismatch: CalibrationMismatch | None = None
 
     # ------------------------------------------------------------------ 查询
 
@@ -224,6 +244,8 @@ class CaptureCore:
             triggers=self.triggers,
             safety=safety,
             target_present=not self._target_missing,
+            calibration_ok=self._calib_mismatch is None,
+            calibration_detail=str(self._calib_mismatch) if self._calib_mismatch else "",
         )
 
     def next_interval_ms(self) -> float:
@@ -267,6 +289,65 @@ class CaptureCore:
         except Exception:  # noqa: BLE001
             pass
         self._opened = False
+
+    # ------------------------------------------------------------------ 标定守卫（尺寸 / DPI）
+
+    @property
+    def expected_geometry(self) -> ExpectedGeometry:
+        """当前生效的标定几何（未声明时 `declared=False`）。"""
+        return self._expected
+
+    @property
+    def calibration_mismatch(self) -> CalibrationMismatch | None:
+        """当前是否存在标定不一致（`None` = 一致或未声明标定）。"""
+        return self._calib_mismatch
+
+    def verify_calibration(self, attempts: int = 3) -> CalibrationMismatch | None:
+        """启动期标定校验：抓第一帧比对几何，不符即抛 `CalibrationMismatch`。
+
+        为什么必须在 `start()` 之前做：一旦采集线程跑起来，感知层就会开始消费帧并产出
+        基于错误 ROI 的决策。那时再发现"尺寸不对"，手上可能已经按下去了。
+
+        抓不到帧（`FAILED` / `NO_NEW_FRAME`）时**不在这里拒绝**：链路本身坏了由降级/安全
+        链路负责，把"没帧"也算成"标定不符"会让排障方向完全错。
+        """
+        if not self._expected.declared:
+            return None
+        frame = None
+        for _ in range(max(1, attempts)):
+            try:
+                result = self.source.grab(int(self._cfg.grab_deadline_ms))
+            except Exception as exc:  # noqa: BLE001 - 抓帧异常交给正常链路
+                self._alert(f"calibration_skip:grab:{type(exc).__name__}")
+                return None
+            if result.frame is not None:
+                frame = result.frame
+                break
+        if frame is None:
+            self._alert("calibration_skip:no_frame")
+            return None
+        mismatch = self._expected.mismatch(frame.width, frame.height, frame.dpi_scale)
+        if mismatch is not None:
+            self._calib_mismatch = mismatch
+            self._alert(f"calibration_mismatch:startup:{mismatch.field}")
+            raise mismatch
+        return None
+
+    def recalibrate(self, width: int, height: int, dpi_scale: float = 0.0) -> None:
+        """接受一套新的标定几何（用户在 UI 里重新标定后调用）。
+
+        这是**唯一**的解锁路径：只有人确认过新的分辨率/DPI，才允许把 `RESOLUTION_CHANGED`
+        放下来。调用方必须同时更新感知层的标定文件，否则"采集放行、ROI 还指着老位置"。
+        """
+        self._expected = ExpectedGeometry(
+            width=int(width),
+            height=int(height),
+            dpi_scale=float(dpi_scale),
+            dpi_tolerance=self._cfg.dpi_tolerance,
+        )
+        self._calib_mismatch = None
+        self._clear(Trigger.RESOLUTION_CHANGED)
+        self._alert(f"recalibrated:{self._expected.describe()}")
 
     # ------------------------------------------------------------------ 目标存活
 
@@ -453,17 +534,25 @@ class CaptureCore:
     # ------------------------------------------------------------------ 帧处理
 
     def _accept_frame(self, raw, now: float) -> CapturedFrame:
-        """新帧：编序号、跑黑屏判据、几何突变检测。"""
+        """新帧：编序号、跑黑屏判据、几何突变检测、标定一致性判定。"""
         cfg = self._cfg
         geometry = (raw.width, raw.height, round(float(raw.dpi_scale), 3))
-        if self._last_geometry is not None and geometry != self._last_geometry:
+        changed = self._last_geometry is not None and geometry != self._last_geometry
+        if changed:
             # 分辨率 / DPI 突变：坐标映射全部失效，必须重建并等稳定。
             self._alert(f"geometry_changed:{self._last_geometry}->{geometry}")
             self._raise(Trigger.RESOLUTION_CHANGED, now)
-            self._last_geometry = geometry
             self._recover(now, force=True)
-        else:
-            self._last_geometry = geometry
+        self._last_geometry = geometry
+
+        mismatch = self._expected.mismatch(raw.width, raw.height, raw.dpi_scale)
+        self._calib_mismatch = mismatch
+        if mismatch is not None:
+            # 与标定不符：**锁存** RESOLUTION_CHANGED（L1 + RELEASE_ALL）。
+            # 关键点是"锁存"：画面稳定下来不等于标定恢复，未知标定下绝不允许自动回 L0。
+            self._raise(Trigger.RESOLUTION_CHANGED, now)
+        elif not changed:
+            # 未声明标定，或已回到标定几何：按既有逻辑解除（升档后至少保持一帧）。
             self._clear(Trigger.RESOLUTION_CHANGED)
 
         black = bool(raw.black_suspect)
@@ -726,6 +815,15 @@ class CaptureService:
         return self._core
 
     @property
+    def calibration_mismatch(self) -> CalibrationMismatch | None:
+        """当前标定不一致（`None` = 一致或未声明标定）；UI 据此提示"请重新标定"。"""
+        return self._core.calibration_mismatch
+
+    def recalibrate(self, width: int, height: int, dpi_scale: float = 0.0) -> None:
+        """接受新标定并解除 `RESOLUTION_CHANGED` 锁存（人工确认后才允许继续跑）。"""
+        self._core.recalibrate(width, height, dpi_scale)
+
+    @property
     def running(self) -> bool:
         """线程是否在跑。"""
         return self._thread is not None and self._thread.is_alive()
@@ -733,10 +831,19 @@ class CaptureService:
     # ------------------------------------------------------------------ 生命周期
 
     def start(self) -> None:
-        """打开后端并启动采集线程；后端全链失败时抛异常（由上层落安全等级）。"""
+        """打开后端 → 校验标定 → 启动采集线程。
+
+        标定不符时**拒绝启动**（抛 `CalibrationMismatch` 并关掉刚打开的后端）：宁可让用户
+        先重新标定，也不能带着错误尺寸跑出错误按键。
+        """
         if self.running:
             return
         self._core.open_current()
+        try:
+            self._core.verify_calibration()
+        except BaseException:
+            self._core.close()
+            raise
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name=f"{self._name}-thread", daemon=True)
         self._thread.start()

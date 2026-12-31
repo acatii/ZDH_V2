@@ -15,7 +15,7 @@ from perception.calib.loader import Calib, load_calib
 from perception.hub import FIELD_KEYS, PerceptionHub
 from perception.slow.detector import build_mob_detection
 from perception.slow.worker import SlowStats
-from perception.snapshot import MobView, Reason
+from perception.snapshot import MobView, PerceptionCalibError, Reason
 from perception.synth import blank_scene, build_scene, make_frame
 
 
@@ -144,12 +144,51 @@ def test_generation_change_invalidates_camera(calib: Calib) -> None:
     assert snapshot.cam is None
 
 
-def test_resolution_mismatch_reports_not_calibrated(calib: Calib) -> None:
+def test_resolution_mismatch_rejects_and_alerts(calib: Calib) -> None:
+    """尺寸不符：全字段判空 + ``CALIB_MISMATCH`` + 明确告警（不静默降级成旧结论）。"""
     frame = make_frame(blank_scene(640, 360), captured_at=1.0)
     hub = PerceptionHub(calib, frame_source=_Frames(frame))
     snapshot = hub.tick(1.001)
-    assert snapshot.hp is None and snapshot.cam is None
-    assert all(reason is Reason.NOT_CALIBRATED for reason in snapshot.reasons.values())
+    assert snapshot.hp is None and snapshot.cam is None and snapshot.mobs is None
+    assert all(reason is Reason.CALIB_MISMATCH for reason in snapshot.reasons.values())
+    alert = snapshot.calib_alert
+    assert alert is not None
+    # 告警码必须与 capture.safety.Trigger 同词，否则 UI 无法归并同一次事件
+    assert alert.code == "resolution_changed"
+    assert alert.expected_size == (1280, 720) and alert.actual_size == (640, 360)
+
+
+def test_ensure_calibrated_refuses_wrong_dpi(calib: Calib) -> None:
+    """启动期守卫：DPI 与标定不符必须直接抛，不允许带着错的 ROI 硬跑。"""
+    hub = PerceptionHub(calib, frame_source=_Frames(None))
+    hub.ensure_calibrated(build_scene(calib, captured_at=0.0))  # 正常帧不抛
+    bad = make_frame(blank_scene(1280, 720), captured_at=0.0, dpi_scale=1.25)
+    with pytest.raises(PerceptionCalibError) as info:
+        hub.ensure_calibrated(bad)
+    assert info.value.alert.code == "dpi_mismatch"
+    assert info.value.alert.expected_dpi == pytest.approx(1.0)
+    assert info.value.alert.actual_dpi == pytest.approx(1.25)
+
+
+def test_dpi_mismatch_mid_run_reports_alert(calib: Calib) -> None:
+    """运行中 DPI 变了：不硬跑，全字段判空 + ``dpi_mismatch`` 告警。"""
+    frame = make_frame(blank_scene(1280, 720), captured_at=1.0, dpi_scale=1.5)
+    hub = PerceptionHub(calib, frame_source=_Frames(frame))
+    snapshot = hub.tick(1.001)
+    assert snapshot.hp is None
+    assert all(reason is Reason.CALIB_MISMATCH for reason in snapshot.reasons.values())
+    assert snapshot.calib_alert is not None and snapshot.calib_alert.code == "dpi_mismatch"
+
+
+def test_recovers_automatically_when_resolution_is_back(calib: Calib) -> None:
+    source = _Frames(make_frame(blank_scene(640, 360), captured_at=1.0))
+    hub = PerceptionHub(calib, frame_source=source)
+    assert hub.tick(1.001).calib_alert is not None
+
+    source.frame = build_scene(calib, captured_at=1.02, frame_seq=1, content_seq=1)
+    snapshot = hub.tick(1.021)
+    assert snapshot.calib_alert is None
+    assert snapshot.hp is not None and snapshot.reasons.get("hp") is None
 
 
 def test_torn_frame_reports_frame_torn(calib: Calib) -> None:

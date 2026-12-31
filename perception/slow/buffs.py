@@ -13,8 +13,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 
-from perception.calib.loader import Thresholds
+from perception.calib.loader import REPO_ROOT, BuffsCfg, Thresholds
 
 STATE_PRESENT = "PRESENT"
 STATE_MAYBE_PRESENT = "MAYBE_PRESENT"
@@ -120,3 +121,43 @@ class BuffTracker:
         for index, slot in enumerate(self._slots):
             results.append(slot.update(observed.get(index), now))
         return tuple(results)
+
+
+class BuffIconCatalog:
+    """Buff 图标素材登记表：**只回答"素材在不在"，不做任何匹配**。
+
+    M2 的定位是"留配置口"：先把"有哪些图标、空槽长什么样"的登记与校验打通，
+    匹配算法等真实素材到位再接（设计 §4.3 / §14.4 第 3 条）。
+    没有素材时必须如实上报"不可用"，**绝不为没有的图标编造模板或空结果**。
+    """
+
+    __slots__ = ("_root", "_templates", "_empty_template")
+
+    def __init__(self, cfg: BuffsCfg, root: str | Path | None = None) -> None:
+        self._root = Path(root) if root is not None else REPO_ROOT
+        self._templates = dict(cfg.templates)
+        self._empty_template = cfg.empty_template
+
+    def _path(self, rel_path: str) -> Path:
+        candidate = Path(rel_path)
+        return candidate if candidate.is_absolute() else self._root / candidate
+
+    @property
+    def icon_ids(self) -> tuple[str, ...]:
+        """已登记图标 id（排序，保证回放确定性）。"""
+        return tuple(sorted(self._templates))
+
+    @property
+    def missing(self) -> tuple[str, ...]:
+        """模板文件缺失的图标 id（排序）；空元组表示素材齐全。"""
+        return tuple(sorted(icon for icon, rel in self._templates.items() if not self._path(rel).is_file()))
+
+    @property
+    def empty_template_ready(self) -> bool:
+        """空槽参考图是否已提供（未提供 ⇒ 无法判定"这一格是空的"）。"""
+        return bool(self._empty_template) and self._path(self._empty_template).is_file()
+
+    @property
+    def ready(self) -> bool:
+        """整套素材是否可用于匹配（空模板齐全 + 至少一个图标 + 无缺失）。"""
+        return self.empty_template_ready and bool(self._templates) and not self.missing

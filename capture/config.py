@@ -40,6 +40,19 @@ class CaptureConfig:
     output_index: int = 0
     """DXGI 输出（显示器）序号；多屏时指定复制哪一块。"""
 
+    # ---- 标定几何守卫（尺寸 / DPI 不符即拒绝硬跑，见 capture/calibration.py）----
+    expected_client_width: int = 0
+    """标定时的客户区宽度；``0`` 表示**未声明标定**（整条守卫不生效，仅供自检/单测）。"""
+
+    expected_client_height: int = 0
+    """标定时的客户区高度；必须与宽度同时声明或同时留空。"""
+
+    expected_dpi_scale: float = 0.0
+    """标定时的 DPI 缩放；``0`` 表示只校验尺寸、不校验 DPI。"""
+
+    dpi_tolerance: float = 0.01
+    """DPI 比较容差（后端不同路径可能上报 1.0 与 1.0000001）。"""
+
     allow_backends: tuple[str, ...] = DEFAULT_ALLOW_BACKENDS
     """允许参与的降级链（白名单 + 顺序）。"""
 
@@ -157,6 +170,24 @@ class CaptureConfig:
             raise ValueError("buffer_pool_size 至少为 1")
         if self.target_poll_ms <= 0:
             raise ValueError("target_poll_ms 必须为正")
+        if self.expected_client_width < 0 or self.expected_client_height < 0:
+            raise ValueError(
+                f"标定尺寸不得为负: {self.expected_client_width}x{self.expected_client_height}"
+            )
+        if (self.expected_client_width == 0) != (self.expected_client_height == 0):
+            raise ValueError(
+                "expected_client_width / expected_client_height 必须同时给出或同时留空，"
+                f"实际 {self.expected_client_width}x{self.expected_client_height}"
+            )
+        if self.expected_dpi_scale < 0:
+            raise ValueError(f"expected_dpi_scale 不得为负: {self.expected_dpi_scale}")
+        if self.dpi_tolerance < 0:
+            raise ValueError(f"dpi_tolerance 不得为负: {self.dpi_tolerance}")
+
+    @property
+    def calibration_declared(self) -> bool:
+        """是否声明了标定几何（决定启动期是否拒绝、运行期是否锁存）。"""
+        return self.expected_client_width > 0 and self.expected_client_height > 0
 
     @property
     def frame_interval_ms(self) -> float:

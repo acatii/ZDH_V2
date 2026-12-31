@@ -5,7 +5,8 @@
 - ``messages``：控制面 JSON 行协议、命令/事件枚举、``cmd_id`` 发号器；
 - ``lease``：唯一心跳租约客户端（250ms 续租、2500ms 宽限）；
 - ``telemetry``：遥测共享内存只读消费（seqlock + 10Hz 合并 + 订阅计数）；
-- ``snapshot_codec``：``WorldSnapshot`` 摘要形状与 JSON 编解码（唯一一份解析）。
+- ``snapshot_codec``：``WorldSnapshot`` 摘要形状与 JSON 编解码（唯一一份解析），
+  含 M2 的只读字段 ``CurrentEdge`` / ``DecisionState`` / 精力剩余 / 参数账单一行文本。
 
 本包**不允许** import ``ui.overlay`` / ``ui.views``，也不允许 import PySide6：
 协议层必须能在无 Qt、无引擎进程的环境下跑自检。
@@ -34,6 +35,8 @@ from ui.protocol.messages import (
 )
 from ui.protocol.snapshot_codec import (
     SUMMARY_SCHEMA_VERSION,
+    CurrentEdge,
+    DecisionState,
     MobMark,
     Rect,
     SummaryDecodeError,
@@ -81,6 +84,8 @@ __all__ = [
     "SummaryDecodeError",
     "Rect",
     "MobMark",
+    "CurrentEdge",
+    "DecisionState",
     "WorldSnapshotSummary",
     "summary_to_dict",
     "summary_to_json",

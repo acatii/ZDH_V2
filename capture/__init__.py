@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+from capture.calibration import CalibrationMismatch, ExpectedGeometry
 from capture.config import (
     BACKEND_BITBLT,
     BACKEND_DXGI,
@@ -77,6 +78,9 @@ __all__ = [
     "BACKEND_PRINTWINDOW",
     "BACKEND_MSS",
     "BACKEND_FAKE",
+    # 标定守卫（尺寸 / DPI 不符即拒绝硬跑）
+    "ExpectedGeometry",
+    "CalibrationMismatch",
     # 帧与像素
     "FramePacket",
     "CapturedFrame",

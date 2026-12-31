@@ -69,6 +69,19 @@ FW_KEY_HARD_MAX_FRAMES = ms_to_frames(FW_KEY_HARD_MAX_MS)  # 180
 
 
 # --------------------------------------------------------------------------------------
+# 点按 / 连击节拍
+# --------------------------------------------------------------------------------------
+
+# 单次「点按」的保持时长：跳跃键必须点一下就松（长按会变成大跳/取消），普通攻击同理。
+KEY_TAP_MS = 40
+KEY_TAP_FRAMES = ms_to_frames(KEY_TAP_MS)  # 2
+
+# 连击步之间的间隔：同一技能连续多段脉冲的最小节拍，短于它会被游戏判成一次按键。
+COMBO_STEP_GAP_MS = 140
+COMBO_STEP_GAP_FRAMES = ms_to_frames(COMBO_STEP_GAP_MS)  # 8
+
+
+# --------------------------------------------------------------------------------------
 # 控制权 / 看门狗
 # --------------------------------------------------------------------------------------
 
@@ -183,6 +196,18 @@ def _assert_timing_invariants() -> None:
             frames == ms_to_frames(ms),
             f"{name}_FRAMES({frames}) 必须等于 ms_to_frames({ms})",
         )
+    # ---- 点按 / 连击 ----
+    for name in ("KEY_TAP", "COMBO_STEP_GAP"):
+        ms = globals()[f"{name}_MS"]
+        frames = globals()[f"{name}_FRAMES"]
+        _require(
+            frames == ms_to_frames(ms),
+            f"{name}_FRAMES({frames}) 必须等于 ms_to_frames({ms})",
+        )
+    _require(
+        0 < KEY_TAP_MS <= COMBO_STEP_GAP_MS,
+        f"点按时长({KEY_TAP_MS}ms) 必须为正且不超过连击间隔({COMBO_STEP_GAP_MS}ms)",
+    )
 
 
 _assert_timing_invariants()

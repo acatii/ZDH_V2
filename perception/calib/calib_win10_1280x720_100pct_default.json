@@ -57,6 +57,7 @@
   "thresholds": {
     "det_conf": 0.35,
     "nms_iou": 0.5,
+    "det_min_box_px": 12,
     "ui_mask_iou": 0.3,
     "ui_mask_cover": 0.5,
     "buff_icon_match_min": 0.72,
@@ -118,7 +119,15 @@
     "input_size": [640, 384],
     "classes": ["mob"],
     "normalize_in_graph": false,
-    "backend_preference": ["openvino", "dml", "cpu"]
+    "backend_preference": ["openvino", "dml", "cpu"],
+    "intra_op_threads": 3,
+    "pad_value": 114,
+    "channel_order": "rgb",
+    "output_layout": "auto"
   },
-  "hash": "sha256:ead8f13c02b50d5f663cbf184a9c2028600fc2ba395bda7c97243b5a4c481221"
+  "buffs": {
+    "templates": {},
+    "empty_template": ""
+  },
+  "hash": "sha256:6761a19c1c37dfb52225560657a875998055b8a4c6e3f30a5eebb335727560b6"
 }

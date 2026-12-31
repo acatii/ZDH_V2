@@ -335,14 +335,43 @@ magic(4) | version(2) | width(2) | height(2) | stride(2) | fmt(2)
 | 统一释放 | 仅依赖看门狗 | M1 起 host 侧统一收口，见 §3.4 |
 | 节流 / 最长按住 | 无 | M1 起 host 侧实现，见 §3.5 |
 
-### 3.2 串口链路语义
+### 3.2 串口链路语义（固件 1.3.1 = ASCII 行协议，已实现）
 
-- **单向串行化**：所有下行指令进入 `hardware_shell` 的**单写线程 + 有界队列（容量 32）**，队列满时**优先保留 `release_all`，其余丢弃最旧**。
-- **帧格式**（建议，M3 定稿）：`MAGIC(1) | LEN(1) | TYPE(1) | CMD_ID(2,LE) | PAYLOAD(n) | CRC16(2,LE)`，定长解析 + CRC 校验，便于固件用极小的 RAM 处理。
-- **上行**：`ACK(cmd_id, status, key_mask)`、`PONG(uptime_ms)`、`DIAG` 响应、以及**主动上报**（看门狗触发、串口溢出、未知命令）。
-- **连接**：Leonardo 的 COM 口在打开时可能因 DTR 复位而短暂消失（bootloader 重枚举）。连接逻辑必须容忍"打开后 500ms 内读到 EOF"，按 3 次、间隔 1s 重连；重连期间 `L1`。
+**基线与实现对齐**：Leonardo 1.3.1 用的是 **ASCII 文本行**，每条以 `\n` 结尾（`\r` 被忽略），
+`SERIAL_BAUD=115200`、`LINE_MAX=32`（单行最多 31 个可见字符，超长整行丢弃并回 `E:overflow`）。
+实现见 `hardware_shell/ascii_protocol.py`（编码/解析）、`transport.py`（端口 + 固件仿真）、`shell.py`（安全壳）。
+
+| 命令 | 语义 | 回包 |
+| --- | --- | --- |
+| `D:<key>` | 按下 | 无 |
+| `U:<key>` | 松开 | 无 |
+| `P:<key>:<ms>` | 定长脉冲（钳 10~1500ms，同键续期不占槽；槽满 8 → 立即释放该键 + `E:pulse_full`） | 无 |
+| `R` | 全释放（键盘 + 所有脉冲） | `OK:R`（**唯一**会 ack 的命令） |
+| `H` | 心跳保活（刷新固件 400ms 主机静默看门狗） | 无 |
+| `V` | 版本查询 | `V:<major>.<minor>.<patch>` |
+| `DIAG?` | 只读诊断 | `DIAG fw=.. hw_estop=.. d2_raw=.. fw_wd=.. up_ms=.. pulses=..` |
+
+错误回包：`E:key`（键名无法解析）、`E:proto`、`E:unknown`、`E:overflow`、`E:pulse_full`、`E:physical_estop`。
+键名三种写法：单字符（`0x20~0x7E`，大小写有语义）、具名键（`left`/`space`/`f1`/`kp5`/`jump`…）、`#HH`（HID usage，
+`0x04~0x77` 或 `0xE0~0xE7`）。**host 必须在编码期拒绝非法键名**：固件对未知键回 `E:key` 且什么也不做，
+若 host 已把它记进影子态，就会出现"以为按住了、其实没按"的静默失步。
+
+- **单向串行化**：所有下行指令进入 `hardware_shell` 的**单写线程 + 有界队列（容量 32）**，队列满时**优先保留 `release_all`**，
+  其余丢最旧；串口 IO 只在该线程内发生，`send()` 只入队（绝不阻塞 60Hz 闭环）。
+- **无魔数、无 CRC**：1.3.1 没有帧头与校验，"行尾即边界"。丢字节只能靠**业务幂等**（`R`/`H`/`DIAG?` 天然幂等）
+  与"心跳空窗后影子态作废"收敛，不能靠重发求确认（`P:` 重发只会延长脉冲）。
+- **连接**：Leonardo 的 COM 口在打开时可能因 DTR 复位而短暂消失（bootloader 重枚举）。连接逻辑必须容忍
+  "打开后 500ms 内读到 EOF"，按 3 次、间隔 1s 重连；重连期间 `L1`。**M2 未实现重连**（见 §12 未验证项）。
+- **二进制帧（`MAGIC`/`LEN`/`TYPE`/`CMD_ID`/`CRC16`）= 固件 1.4 提案，已暂缓**：需重新烧录 + 整轮回归，
+  且 1.3.1 现网可用。§3.3 / §3.5.1 / §3.5.2 中依赖 `cmd_id` / `renew_hold` 的描述一律视为 **1.4 计划**，
+  不得当作现状实现（逐条差异见 §11）。
 
 ### 3.3 `cmd_id` 幂等去重
+
+> **现状（1.3.1）**：线上**没有** `cmd_id`、没有逐条 ACK、没有 8 位去重位图（见 §11.2）。
+> host 侧 `cmd_id` 只用于审计、回执对齐与日志；其中**降级指令**的 `cmd_id` 由
+> `hardware_shell.dispatch.CommandIdAllocator` 单调独立发号，**绝不复用原指令 id**（详情见 §12.2）。
+> 以下为 1.4 计划。
 
 - host 生成 `cmd_id`：`uint16` 单调递增，到 65535 回绕到 0。
 - 重发规则：ACK 超时（默认 `ack_timeout_ms = 50`）→ **原 `cmd_id` 原样重发**，最多 2 次；仍失败 → `L1` 并上报。
@@ -362,9 +391,13 @@ magic(4) | version(2) | width(2) | height(2) | stride(2) | fmt(2)
 
 `safe_release` 的实现要求：
 
-- **不看 ACK 直写**，连续发送 3 次、间隔 20ms（串口乱序/丢字节的容错），随后异步等 ACK，不等结果。
+- **不看 ACK 直写**，连续发送 3 次 `R`、间隔 20ms（串口乱序/丢字节的容错），随后异步等 `OK:R`，不等结果。
 - 重复调用幂等（内部 `_released` 标志 + 500ms 内去重）。
 - 不得在锁内做串口 IO（避免死锁）。
+
+**已实现（`hardware_shell/shell.py::AsciiShell.release_all / close`）**：连发 3 次 `R`（间隔 20ms）→
+尝试读 `OK:R` → 影子态立刻清空；`close()` 的**最后一步之前**必定先走这条路径，然后才关端口；
+`release_all` 500ms 内重复请求直接返回。上下文管理器与 `install_atexit()` 都能触发同一收口。
 - 可选 supervisor：若后续引入独立守护进程，则守护进程通过命名事件（Named Event / 心跳文件 `mtime`）监控主进程，发现心跳停止 500ms 后**自行打开串口**发 `release_all`。此方案与固件看门狗双保险，M3 评估是否需要（成本：串口独占会导致主进程重连）。
 
 ### 3.5 发键节流与 Longest-Hold 保护
@@ -408,34 +441,46 @@ magic(4) | version(2) | width(2) | height(2) | stride(2) | fmt(2)
 - **容错**：对未按下或已松开的键收到 `renew_hold` → `rejected_stale`，不报错、不重试、不重复续租。
 - **与节流的关系**：续租走同一写队列，但优先级低于 `release_all`、高于普通动作；队列满时**先丢普通动作、保续租**（丢续租会直接把键送进 `hard_max`）。
 
-### 3.5.2 N3：`charge_keys` ↔ `movement` / `expect_hold_ms` 的协议映射
+### 3.5.2 N3：`charge_keys` ↔ `movement` / `expect_hold_ms` 的映射（ASCII 等价表达）
 
-配置侧（`config`：`keymap.movement_keys`、`skills[].charge_keys`）→ 契约侧（`ShellCommand`）→ wire 侧的完整对应关系：
+**结论：1.3.1 上不通新增 wire 字段；`FLAGS` / `HOLD_MS` / `renew_hold` 全部暂缓到固件 1.4。**
+三类键在 ASCII 协议下的等价实现如下（实现见 `hardware_shell/shell.py`）：
 
-| # | 键类别（配置来源） | `ShellCommand` 字段取值 | wire 变更 | 固件单键 `hold_deadline` | 续租行为 |
-| --- | --- | --- | --- | --- | --- |
-| 1 | 普通键（不在 `movement_keys`，也不在 `charge_keys`） | `movement=False`、`expect_hold_ms` 省略 | 沿用 1.3.1 `key_down` / `key_up`，无新字段 | 按下即 `now + 3000`（实际由 host 1200ms 提前收） | 无 |
-| 2 | 合法移动键（`keymap.movement_keys`） | `movement=True`、`expect_hold_ms` 省略 | `FLAGS.MOVEMENT=1`（新增 1 字节 `FLAGS`） | 按下同上；每次 `renew_hold` 推到 `now + 3000` | `hardware_shell` 500ms tick，直到 FSM 撤销移动意图 |
-| 3 | 蓄力键（`skills[].charge_keys` 命中） | `movement=False`、`expect_hold_ms=<技能声明值>`（>0，建议上限 8000） | `FLAGS.CHARGE=1` + `HOLD_MS(2B,LE)` | 按下即 `now + min(HOLD_MS + charge_grace_ms, 3000)`；之后每次续租推到 `now + 3000` | `hardware_shell` 500ms tick，直到 `expect_hold_ms` 用尽 |
+| # | 键类别（配置来源） | `ShellCommand` 字段取值 | 线上表达（1.3.1） | host 侧兜底 |
+| --- | --- | --- | --- | --- |
+| 1 | 普通键（不在 `movement_keys`，也不在 `charge_keys`） | `desired_holds` 含该键、`max_hold_guard_ms=0` | `D:<key>` / `U:<key>` 差分下发 | `key_hold_max_ms`（默认 1200ms）到期即 `U:`，记 `host_guard_trips` |
+| 2 | 移动键（`keymap.movement_keys`） | `desired_holds` 持续含该键（FSM 每帧重申） | 同上，**线上无区别** | 同上；影子态保证不重复 `D:`，因此"持续移动"只是一条长期 hold |
+| 3 | 蓄力键（`skills[].charge_keys` 命中） | `hold_exempt_keys ⊆ charge_keys ⊆ desired_holds` + `max_hold_guard_ms ∈ (0, 3000]` | 同上，**线上无区别** | guard 值即 host 侧按住上限（`_effective_guard_ms`）；**豁免不免上限**——固件没有单键计时，host 上限是唯一兜底（§11.5 风险 1） |
 
-配置互斥校验：同一键不得同时出现在 `movement_keys` 与 `charge_keys`，加载期直接 `config.rejected`，避免"豁免语义"自相矛盾。
+关键约束：
 
-**wire 是否新增字段：是，且属协议变更，与 `cmd_id` 同批次进入固件 1.4。**
+- **豁免必须由指令显式声明**（`hold_exempt_keys` 非空且 `max_hold_guard_ms > 0`，构造期强校验）；
+  安全壳不接受"隐式白名单"，且**不因豁免而取消上限**——1.3.1 没有固件侧 `hold_deadline`，
+  一旦按豁免放行就等于把"卡键无上限"装回来。
+- **重申即续命（1.3.1 没有 `renew_hold` 的等价物）**：上层每帧重申同一 `desired_holds`，
+  安全壳就把该键的 host 侧上限**往后推**（`_plan` 里对所有仍被持有且被重申的键重置 deadline）；
+  只有"没人再重申"的孤儿 hold 才会到期强松。若做成"按下那一刻起算死"，持续移动会每 1.2s
+  被松一次再按回来，游戏里表现为角色一顿一顿地走。
+- **>1500ms 的蓄力不能用单条 `P:`**（固件钳到 1500ms），且 `D:` 长按无固件兜底。正确做法是**拆段**：
+  由 skills 侧把长蓄力拆成若干 `D:`/`U:` 段（或 ≤1500ms 的 `P:` 序列），而不是上调任何上限。
+- **版本协商**：`V` 是 1.3.1 上唯一可用的能力探测；若未来固件支持 `FLAGS`/`renew_hold`，由
+  `ShellConfig.expected_fw_version` + `health().fw_mismatch` 触发能力分支，**不支持时绝不发未知命令**
+  （1.3.1 会回 `E:unknown`，等于静默丢失一条指令）。
 
-- `key_down` 的 payload 尾部追加 `FLAGS(1)`（bit0=`MOVEMENT`、bit1=`CHARGE`）+ `HOLD_MS(2,LE)`；帧头已有 `LEN`，结构不变，旧解析器读到多余字节即可忽略，但**语义上不理解为"兼容"**。
-- 新增命令类型 `renew_hold`：payload 仅 `key(1)`，复用 `cmd_id` 去重与 ACK 回显。
-- 若坚持"不新增字段"（严格 1.3.1）：固件没有 `FLAGS` / `HOLD_MS` / `renew_hold` 概念，则 `charge_keys` 与 `movement_keys` 只能退化为"声明式 tap 循环"（`key_down` + 固定 `key_up`），蓄力被压到 ≤3000ms 且无续命 —— 结论：**M3 决定走新增字段**，不牺牲蓄力能力。
-- 版本协商：`fw_version < 1.4` 时 host 不登记 `renewable`、完全不下发 `renew_hold`，`charge_keys` 一律压缩到 3000ms 内。
+### 3.6 心跳与看门狗（1.3.1 现实版）
 
-关键约束：**豁免必须由指令显式声明**（`movement=True` 或 `expect_hold_ms>0`），安全壳不接受"隐式白名单"——避免某个键被加上白名单后永久不受保护。
-
-### 3.6 心跳与看门狗
-
-- host → 固件：`ping` 每 **100ms**（不依赖 FSM 是否在动作）。心跳线程独立于 `step()`，即使 `step()` 卡死也继续发。
-- 固件：400ms 无合法帧 → 全松键 + 进入 safe 状态（收 `ping`/`hello` 方可恢复），并把 `watchdog_trips += 1` 记录在 `DIAG?` 中。
-- host 侧：连续 3 次 ping 无 `pong`（即 ~300ms）→ `L1`；500ms 无 pong → 视为设备离线，`L2` + 报警，并尝试重连（不阻塞 FSM）。
-- 心跳报文必须与动作指令走**同一队列**（保证顺序与"最后心跳即最后动作"的一致性），但 ping 队列繁忙时允许合并（丢中间心跳、保留最新的一个）。
-- **`ping` 与 `renew_hold` 职责不可互换**：`ping`（100ms）只证明"链路活着"，**不延长任何键的按住窗口**；键窗口的延长只由 `renew_hold`（500ms，§3.5.1）负责。反过来，`renew_hold` 也不能替代链路心跳——否则一个长按就会把"host 已死"的事实掩盖 3s。
+- host → 固件：`H` 每 **100ms**（`ShellConfig.heartbeat_ms`，= 400ms / 4），由**独立写线程**发送，
+  不依赖 `step()` 是否在动作，因此 `step()` 卡死也不会导致看门狗误触发（反而正是我们要它保命的场景）。
+- 固件：400ms 内无**任意合法行** → 全释放一次；**没有 safe 锁定态**（下一条合法行立即恢复执行），
+  也**不主动上报**（源码刻意不打印，避免主机疑似已死时写串口阻塞）。
+- host 侧等价物（固件不给 `pong`、不给 `watchdog_trips`，只能自算）：
+  - "链路是否活着" = 写成功 + 心跳空窗：`now - last_write_at > 400ms` 即判定"固件必然已全松"，
+    `heartbeat_gap_trips += 1`、**作废影子态**并补发 `R`（`shell.py::_check_heartbeat_gap`）。
+    不这么做的后果是致命失步：host 以为键还按着、不再发 `D:`，而游戏里角色早停了。
+  - `DIAG?` 的 `fw_wd` 是**当前锁存位**，绝不参与计数（固件没有计数器，见 §11.4）。
+- 心跳必须与动作走**同一写队列/同一把锁**，保证"最后一条心跳即最后一条动作"的顺序；串口写失败只记
+  `health().link_down`，绝不抛回 60Hz 安全路径。
+- 1.4 计划：`ping` / `PONG(uptime_ms)`、`watchdog_trips` 计数器、主动上报（见 §3.8）。
 
 ### 3.7 `DIAG?` 健康查询
 
@@ -773,6 +818,7 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 | v0.2-draft | 2026-12-31 | M0 拍板落地：①兜底后端降级不再强制锁 `L1`，改告警 + 降频 + 放宽 `pause_frame_age_ms`，判据为实测帧率/黑屏/失焦（§1.4/§1.7/§2.2/§7）；②保留固件 3000ms 硬上限，>3s 蓄力由 host 500ms `renew_hold` 续命（§3.5/§3.5.1）；③新增 N3 `charge_keys` ↔ `movement/expect_hold_ms` 协议映射表与 wire 字段结论（§3.5.2） |
 | v0.3-draft | 2026-12-31 | M1 落地记录：新增 §9 实现附注（文件清单、实现取舍、实机实测 6.7ms/13.8ms、两个实机踩坑、未验证项、`FramePacket` 契约缺口、fake 注入映射）；采集代码见 `capture/`，测试见 `tests/test_m1_capture_*.py` |
 | v0.4-draft | 2026-12-31 | ①新增"目标消失"处置：`GrabStatus.TARGET_GONE` / `Trigger.TARGET_GONE`(L1) / `win32.check_target`，目标消失**不进降级链**、旧帧作废、回来后强制重建（§1.6/§1.7/§2.2/§9）；②新增 §11 固件参考实现差异清单（只读对照 `docs/reference/firmware/leonardo_hid.ino`，未改固件参考文件） |
+| v0.5-draft | 2026-12-31 | M2 落地：①固件路线拍板"保留 Leonardo 1.3.1 ASCII 行协议"，二进制 1.4（`FLAGS`/`HOLD_MS`/`renew_hold`/CRC）标为暂缓，§3.2/§3.3/§3.4/§3.5.2/§3.6 按 ASCII 现状重写；②新增 `hardware_shell/{ascii_protocol,transport,shell}.py`（差分下发、100ms 心跳、host 侧 Longest-Hold、退出必发 `R`、Mock 固件闭环）；③修 `dispatch`：降级 `cmd_id` 单调独立发号、时间戳取当前、补归因 `EmitCause`；④`capture` 新增标定守卫（启动拒绝 + 运行期锁存 `RESOLUTION_CHANGED` + `recalibrate()` 唯一解锁）；⑤新增 §12 实现附注（文件清单、修正前后对比、风险/回滚、未验证项） |
 
 ---
 
@@ -851,4 +897,66 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 - 文档 §3.7/§4 的 `DIAG` 字段与 `ShellHealth` 字段（`last_cmd_id`/`watchdog_trips`/`uart_error_count`…）
   在 1.3.1 上**全部取不到真值**，只能由 host 侧自算（例如 `watchdog_trips` 用"400ms 内无 pong 的次数"近似）。
 - 固件现有的 `V:` 回包是**唯一**可用的版本协商手段，`hw_version` 之名不存在。
+
+---
+
+## 12. 附录 B：M2 实现附注（ASCII 安全壳 + 降级归因 + 标定守卫）
+
+### 12.1 文件清单
+
+| 文件 | 职责 |
+| --- | --- |
+| `hardware_shell/ascii_protocol.py` | 线上命令编码（`D:`/`U:`/`P:`/`R`/`H`/`V`/`DIAG?`）、键名规范化（单字符 / 具名键 / `#HH`）、行宽守卫（≤31 字符）、脉冲钳位（10~1500ms）、回包解析（`OK:R` / `V:` / `DIAG` / `E:*`） |
+| `hardware_shell/transport.py` | `SerialTransport` 端口协议；`MockFirmwareTransport`（按固件源码逐条对齐的行为仿真：键名解析、脉冲槽满即释放、400ms 看门狗、`E:*` 回包）；`StreamSerialTransport`（pyserial 鸭子类型包装，不新增硬依赖） |
+| `hardware_shell/shell.py` | `AsciiShell`：影子态差分下发、100ms `H` 心跳、1Hz `DIAG?`、host 侧 Longest-Hold、全松收口、失步自愈、健康快照 |
+| `hardware_shell/dispatch.py` | 唯一出口：守卫上限校验；降级指令 `cmd_id` 单调独立发号 + 当前时间戳 + 归因（`EmitCause`） |
+| `capture/calibration.py` | `ExpectedGeometry` / `CalibrationMismatch`：标定几何比对的唯一实现 |
+| `capture/config.py` | 新增 `expected_client_width/height`、`expected_dpi_scale`、`dpi_tolerance`（未声明 = 守卫不生效） |
+| `capture/supervisor.py` | 启动期 `verify_calibration()` 拒绝；运行期标定不符**锁存** `RESOLUTION_CHANGED`；`recalibrate()` 唯一解锁路径 |
+| `tests/test_m2_hardware_ascii.py` | 21 例：差分/脉冲/键名/心跳/空窗自愈/退出必发 `R`/host 守卫/`DIAG` 字段 |
+| `tests/test_m2_hardware_dispatch.py` | 7 例：降级 `cmd_id` 发号、时间戳、归因、合法指令透传 |
+| `tests/test_m2_capture_calibration.py` | 13 例：启动拒绝、服务启动拒绝并关后端、运行期锁存、唯一解锁路径、L1 首动作 `RELEASE_ALL` |
+
+### 12.2 `dispatch` 两处修正（原失败表现 → 现行为）
+
+| 项 | 原实现 | 失败表现 | 现实现 |
+| --- | --- | --- | --- |
+| 降级 `cmd_id` | `command.cmd_id + 1` | 与上一条真实指令撞号 → 安全壳按幂等去重把**降级指令本身丢弃**，即"该松手时什么也没发生" | `CommandIdAllocator`（进程级独立单调空间，起点 `1e9`；调用方 id 涨过起点时自动抬到其 +1 之上）；可注入自定义分配器 |
+| 降级时间戳 | 抄原指令的 `issued_at` | 降级动作被排到它本该覆盖的指令之前，排障看不出真实顺序 | 取 `clock()` 当前时间（可注入假时钟） |
+| 归因 | 只有 `FailCode.SKILL_TIMEOUT` | 与普通 `SW_CMD` 无法区分 | `EmitResult.cause = HOLD_GUARD_REJECTED` + `fallback_of=<原 cmd_id>`；契约字段不变（`trigger_source` 仍为 `SW_CMD`，因 `core` 枚举冻结） |
+
+### 12.3 标定守卫（尺寸 / DPI）
+
+规则（`capture/calibration.py` + `supervisor.py`）：
+
+1. **未声明标定**（`expected_client_width/height = 0`）→ 整条守卫不生效（向后兼容，整屏自检不受影响）；
+2. **启动期**：第一帧与标定不符 → `CaptureService.start()` 抛 `CalibrationMismatch` 并**关掉刚打开的后端**，
+   异常文案包含标定值、实际值以及"请重新标定"的可执行提示；抓不到帧**不算**标定不符（链路问题走降级链）；
+3. **运行期**：帧几何与标定不符 → 抬 `RESOLUTION_CHANGED`（`L1`，首个安全动作必为 `RELEASE_ALL`）并**锁存**：
+   只要画面没回到标定几何、且没人调用 `recalibrate()`，稳定窗口过后也**不会**自动回 `L0`；
+4. **解锁唯一路径**：`CaptureCore.recalibrate(w, h, dpi)` / `CaptureService.recalibrate(...)`（人工确认新标定后调用；
+   调用方必须同步更新感知层标定文件，否则"采集放行、ROI 还指着老位置"）；
+5. DPI 校验可单独关闭（`expected_dpi_scale = 0` 表示只校验尺寸），比较带 `dpi_tolerance`（默认 0.01）。
+
+### 12.4 风险 / 失败表现 / 回滚
+
+| 改动 | 风险 | 失败表现 | 回滚方式 |
+| --- | --- | --- | --- |
+| ASCII 安全壳接管发键 | 与真机行为差异（仿真 ≠ 硬件） | 键发不出去 / 该松不松 | 不装配 `AsciiShell`，回退到直接调 `sender.send()` 的旧路径；固件未动，**无需烧录回滚** |
+| host 侧 Longest-Hold 兜底 | 上限设太短会截断合法长按 | 蓄力/移动被提前松开（日志 `host_guard_trip:<key>`） | 调大指令的 `max_hold_guard_ms`（≤3000）或拆段；**不要**关掉这一层（1.3.1 无固件兜底，§11.5 风险 1）。注意语义是"重申即续命"：孤儿 hold 才会被强松 |
+| 心跳频率 100ms | 串口繁忙时挤占带宽 | 动作延迟抖动、`write_count` 偏高 | 调整 `ShellConfig.heartbeat_ms`，但必须满足 `heartbeat_ms * 2 <= watchdog_ms` |
+| 降级 `cmd_id` 独立空间 | 与调用方 id 空间不一致导致日志对不上 | 审计时看到两个号段 | 注入调用方自己的 `CommandIdAllocator`，共用同一计数器 |
+| 标定守卫 | 标定未同步时会拒绝启动（表现为"打不开"） | `CalibrationMismatch`，UI 提示重新标定 | 把 `expected_client_*` 置 0 可关闭守卫（仅限调试）；或按提示重新标定后启动 |
+
+### 12.5 未验证项（本轮未做，勿当成已完成）
+
+1. **真机串口**：`StreamSerialTransport` 未接真 Leonardo 跑过；DTR 复位重枚举、`E:overflow` 实际触发、
+   长时间（≥30min）心跳稳定性均未实测。`MockFirmwareTransport` 只是行为仿真。
+2. **重连**：串口掉线目前只记 `link_down`，**没有**自动重连（文档 §3.2 的"3 次/1s"未实现）。
+3. **`P:` 与 `D:` 的实机时延**：脉冲实际保持时长、`D:`→`U:` 的最小可识别间隔需实机标定；
+   `min_cmd_gap_ms=15`、`key_hold_max_ms=1200` 仍是文档建议值。
+4. **鼠标能力**：1.3.1 无任何鼠标命令，依赖鼠标落点的技能在真机上仍无法落地（§11.2 已登记）。
+5. **标定守卫与感知层的联动**：`recalibrate()` 只更新采集侧期望值；感知层 `perception.calib` 的
+   重新加载/ROI 重建由上层装配负责，本轮未接线。
+6. **`DIAG?` 实机样例**：解析器按固件源码字段名实现，但（按 §10 清单）尚无真实抓包样本校验。
 
