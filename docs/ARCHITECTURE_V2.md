@@ -1,0 +1,234 @@
+# ZDH_V2 架构说明（v2.1）
+
+> 本文件是 v2.1 架构的唯一权威描述。任何实现与本文冲突时，以本文为准；要改架构，先改本文。
+
+## 0. 一句话定位
+
+**纯核心 + 薄外壳**：核心只做「给定快照与种子，算出这一帧该按什么键」；抓屏、串口、文件、线程、时钟全部属于外壳，核心一行都不能碰。
+
+```python
+StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConfig, rng: RandomSource)
+```
+
+同一个快照序列 + 同一个 `rng_seed` ⇒ 1ms 级离线回放，输出 **100% 一致**。
+
+## 1. 六条铁律
+
+| # | 铁律 | 具体要求 | 违反后果（实测会发生什么） |
+|---|------|----------|---------------------------|
+| 1 | **纯核心** | `step()` 内禁止 `time.*` / `sleep` / `open` / `serial` / 线程 / 全局可变状态；时间只能读 `snapshot.captured_at` | 回放与实机分叉，问题无法复现，只能靠猜 |
+| 2 | **可复现** | 核心所有随机必须来自 `core.random_source.RandomSource`；同种子同序列 | 拟人化动作每次不同，回归测试全部失效 |
+| 3 | **唯一写入口** | 只有 `world_model` 能写世界状态；决策/技能只能读只读黑板 `WorldSnapshot` | 多个模块各写一份坐标，定位漂移互相打架 |
+| 4 | **记忆物理隔离** | 运行期只输出带 `dirty` / `physics_signature` / `energy` / `external_interference` 标记的 `replay_v2`；长期库只能由离线 `consolidator` + 人工确认写入 | 脏数据（掉线、被打断）污染长期经验，越跑越蠢 |
+| 5 | **安全壳优先** | 任何输出都必须包成 `ShellCommand`（幂等 `cmd_id` + Longest-Hold + 400ms 看门狗 + `release_all` 兜底） | 核心崩了键还按着，角色一路撞墙 |
+| 6 | **单向依赖** | 只允许上层依赖下层；下层 import 上层即视为架构缺陷，评审直接打回 | 循环依赖 → 改一行炸一片，无法单测 |
+
+## 2. 分层与单向依赖
+
+```
+            ┌─────────────────────────────────────────────┐
+   最上层   │  runtime（装配 60Hz 闭环 + 黑匣子）           │  ui（Dashboard/Overlay）
+            └───────────────┬─────────────────────────────┘
+                            │ 只能向下
+            ┌───────────────▼─────────────────────────────┐
+   决策层   │  decision（值班经理 BT / 精力 / 拉黑 TTL）    │
+            └───────────────┬─────────────────────────────┘
+            ┌───────────────▼─────────────────────────────┐
+   执行层   │  skills（原子技能 FSM）  humanize（拟人化）   │
+            └───────────────┬─────────────────────────────┘
+            ┌───────────────▼─────────────────────────────┐
+   知识层   │  roadbook（EdgeBook）  memory（几何桶，只读）  │
+            └───────────────┬─────────────────────────────┘
+            ┌───────────────▼─────────────────────────────┐
+   感知层   │  world_model（唯一写入口） perception capture  │
+            └───────────────┬─────────────────────────────┘
+            ┌───────────────▼─────────────────────────────┐
+   地基     │  core（contracts/slots/failcodes/rng） config │
+            └─────────────────────────────────────────────┘
+
+   旁路（可依赖任意层，但绝不能被核心 import）：
+     hardware_shell（硬件安全壳）、interrupts（打断）、consolidator（离线）、tools（开发期）、firmware（下位机）
+```
+
+硬性约束：
+
+1. `core` 只 import 标准库；`config` 只 import 标准库。
+2. `perception` / `capture` 不得 import `world_model`、`decision`、`skills`。
+3. `decision` 只读 `EdgeBook` 契约，不得 import `skills` 内部实现（通过 `SkillRequest`/`SkillOutcome` 交互）。
+4. `consolidator`、`tools`、`ui`、`runtime` 不得被任何下层 import。
+5. 跨包通信一律走 `core/contracts.py` 里的冻结 dataclass，禁止传裸 dict / 裸 tuple。
+
+## 3. 两阶段运行
+
+### 3.1 阶段 A：进图 / 物理参数变化时执行一次（可离线）
+
+```
+静态地图像素 + 物理底座(resolved_physics) + 可选离线先验
+        │
+        ├─ 平台/梯子/传送点识别 → 图节点
+        ├─ 图论寻路（A* / Dijkstra）→ 边集合
+        ├─ 每条边烘焙：takeoff_window / landing_range / expected_airtime_sec
+        │              timeout_sec / dynamic_sensitivity / can_drop_down / geom_key
+        └─ 产出只读 EdgeBook（目录面 summary + 细则面 specs + safe_rest_spots + physics_signature）
+```
+
+触发重烘焙的三个条件（任一满足即作废当前 `EdgeBook`）：
+- `map_id` 变化；
+- `physics_signature` 变化（换移速/跳跃 %、重新标定物理表）；
+- 核心报 `MAP_CHANGED` 失效码。
+
+### 3.2 阶段 B：60Hz 单帧闭环
+
+```
+抓屏（DXGI→BitBlt→PrintWindow/mss，后台单槽容量 1）
+   → perception 快线/慢线（各自 LatestSlot，读不到返回 None，绝不阻塞）
+   → world_model（双阶段定位 + VR 夹边 + 决策前预测）→ WorldSnapshot（只读黑板）
+   → decision（值班经理 BT 抢占 + 精力大周期状态机 + 临时拉黑 TTL）
+   → skills（enter/tick/abort 原子技能 FSM，非阻塞 charge、三段 drop_down）
+   → humanize（带种子、单调不提速、绝不改安全路径）
+   → StepOutput.ideal_cmd
+   → hardware_shell（回执回填预测 + Longest-Hold + 400ms 看门狗 + 幂等 cmd_id）
+   → 黑匣子（60Hz 轨迹 + 低频 JPEG 缩略图）+ replay_v2
+```
+
+关键点：**单槽容量恒为 1**。积压的旧帧比丢帧更危险，它会让闭环用 300ms 前的画面做决定。
+
+## 4. 契约清单（`core/contracts.py`，`SCHEMA_VERSION = 1`）
+
+全部为 `@dataclass(frozen=True, slots=True)`；映射字段在 `__post_init__` 冻结为 `MappingProxyType`。
+
+| 契约 | 归属层 | 说明 |
+|------|--------|------|
+| `FramePacket` | capture | 单帧采集结果（序号/时间/尺寸/黑屏/焦点/来源） |
+| `MobEntity` | perception | 单只怪物（含 `conf` 与 `detected_at` 新鲜度） |
+| `WorldState` | world_model | 当前位姿与定位质量（`loc_source` / `vr_clamped_*` / `probe_y_disagreement` / `teleport_expected`） |
+| `MotionPrediction` | world_model | 决策前预测，决策层禁止自行外推 |
+| `WorldSnapshot` | world_model | 唯一只读黑板（含 `energy` / `rest_state` / `physics_signature` / `platform_mob_density` / `prediction`） |
+| `EdgeSummary` | roadbook | 目录面：决策层批量扫描用 |
+| `EdgeSpec` | roadbook | 细则面：执行层消费的完整边参数（含 `takeoff_window`、`landing_range`、`dynamic_sensitivity`、`can_drop_down`、`geom_key`） |
+| `EdgePrecondition` | roadbook | 边的静态前置条件（`tag` + `details`） |
+| `SafeRestSpot` | roadbook | 安全休息点（精力状态机允许停留） |
+| `EdgeBook` | roadbook | 阶段 A 产物：`summary` + `specs` + `safe_rest_spots` + `physics_signature` |
+| `SkillKeySpec` | skills | 技能按键/节流参数（`hold_mode` 三语义、`direction`、`range_min_max`、`cd_ms`） |
+| `SkillParamLedger` | skills | 参数账单，`format_one_line()` 输出固定一行 |
+| `SkillRequest` / `SkillOutcome` | decision ↔ skills | 请求/回报（含退出原因码、超时、外部打断、`resume_hint`） |
+| `KeyPulse` / `ShellCommand` / `ShellFeedback` | hardware_shell | 幂等 `cmd_id`、优先级、`trigger_source`、`raw_pin_level` |
+| `ReplayRecord` | memory | 带 `dirty`/`physics_signature`/`geom_key`/`energy`/`rest_state`/`external_interference`/`rng_seed` |
+| `StepOutput` | core | `ideal_cmd` + `ledger` + `active_edge_id` + `state_tag` |
+
+> 变更规则：字段增删 ⇒ `SCHEMA_VERSION + 1` ⇒ 同步本表 ⇒ 通知视觉/硬件/UI 三位同事。
+
+## 5. 三按键语义（tap / hold / charge）
+
+同一个键通道只有三种语义，`ShellCommand` 与 `SkillKeySpec.hold_mode` 必须严格对齐：
+
+| 语义 | 发出形式 | 释放方式 | 看门狗 |
+|------|----------|----------|--------|
+| `tap` 点按 | `pulses=[KeyPulse(key, hold_ms=...)]` | 由安全壳按时长自动释放 | 不参与 Longest-Hold |
+| `hold` 按住 | `desired_holds=(key,)` | 下一次指令改写或 `release_all` | 超过 `max_hold_guard_ms` 强制抬键 |
+| `charge` 蓄力 | `desired_holds` + `hold_exempt_keys=(key,)` | FSM 收到蓄力完成回执后主动释放 | **豁免**（合法蓄力，不抬键） |
+
+配套约束：
+- `release_all=True` 的指令优先级最高，任何场景都可立刻全部抬键；
+- `hold_exempt_keys` 只允许出现在 `charge` 语义的技能上，其它技能滥用在评审中直接打回；
+- `priority` 由 decision 给出，安全壳只认数值，不认来源（`trigger_source` 仅用于日志与回填）。
+
+## 6. `drop_down` 三段下跳时序
+
+顺序敏感，禁止调换；常量全部来自 `config/timing.py`。
+
+```
+t=0.00s  ── ① 按下「下」键            DROP_PRESS_SEC      = 0.10s  (6 帧)
+t=0.10s  ── ② 「下」保持中，点按「跳」  DROP_JUMP_MS        = 60ms   (4 帧)
+t=0.16s  ── ③ 跳起后继续按住「下」      DROP_POST_JUMP_SEC  = 0.08s  (5 帧)   ← 保证穿越平台而非原地小跳
+t=0.24s  ── 动作段结束
+t≤0.49s  ── ④ 空中锁定，禁止任何跳跃类指令  DROP_AIR_LOCK_SEC = 0.25s (15 帧)
+```
+
+FSM 要求：
+- `enter` 记录 `drop_started_at`，`tick` 只按 `snapshot.captured_at` 推进，**不得用真实 sleep**；
+- 空中锁定期间若收到跳跃请求，直接返回 `SkillExitReason.PRECONDITION_FAILED`，不排队；
+- 超时判定用 `DROP_TOTAL_SEC` 作为下限，`EdgeSpec.timeout_sec` 作为上限；
+- 落点校验读 `EdgeSpec.landing_range`，失败报 `FailCode.BOUNDS_REJECTED`，不重试同一时序。
+
+## 7. 几何桶规则（`memory/geom_bucket.py`）
+
+编码（发布后不得更改，历史桶全靠它对齐）：
+
+```
+climb_up     →  climb_up|dx=<16px 桶>|edge=<safe|mid|tight|off_near|off_far|unk>|h=<64px 桶>
+jump_up      →  jump_up|dx=<16px 桶>|dy=<64px 桶>
+jump_across  →  jump_across|gap=<16px 桶>|dy=<64px 桶>
+桶主键        →  {physics_signature}|{geom_key}
+```
+
+规则：
+1. **粒度**：水平量（`dx` / `gap`）16px 网格，垂直量（`dy` / `h`）64px 网格；
+2. **取整**：`floor` 对齐桶下界（不用四舍五入，避免负数边界来回漂移）；
+3. **edge 分级**（由 `TRIGGER_X_OFFSET_LIMIT=48`、`RELEASE_LEAD_LIMIT=32` 派生）：
+   `safe ≤16px` → `mid ≤32px` → `tight ≤48px` → `off_near ≤96px` → `off_far >96px`，未知记 `unk`；
+4. **样本门槛**：`BUCKET_MIN_SAMPLES=3`，不足 3 次的桶只记录、不下发参数；
+5. **在线更新**：`BUCKET_EMA_ALPHA=0.3`（仅 consolidator 使用，运行期零写盘）；
+6. **成功率**：`beta_smooth_rate()` = Beta(1,1) 平滑，`total=0` 返回 `0.5`，防止 1/1 被当成 100%；
+7. **禁止预置**：不允许在代码里塞任何“历史经验数值”，初值一律来自物理底座或空桶。
+
+## 8. 记忆物理隔离
+
+- 运行期产出只有 `replay_v2`（含 `dirty` / `dirty_reasons` / `physics_signature` / `geom_key` / `energy` / `rest_state` / `external_interference` / `rng_seed`）；
+- 脏标记来源：`SERIAL_DISCONNECT`、`USER_YIELDED`、`LIE_DETECT`、`SENSOR_LOST`、`MAP_CHANGED`、掉帧超阈；
+- `consolidator` 只在离线运行：按 `{physics_signature}|{geom_key}` 跨图汇总 → 出候选 → **人工确认** → 入库；
+- 物理指纹变化即视为换桶，旧桶数据保留但不再参与新指纹下的决策。
+
+## 9. 控制与外置接口
+
+| 接口 | 规则 |
+|------|------|
+| Dashboard Controller 桥 | 异步；**唯一**持有 2.5s 心跳租约（`DASHBOARD_LEASE_GRACE_SEC`）；参数热更新只允许在“站稳边界”原子提交 |
+| Overlay | 纯旁路，只读，零开销；不得阻塞闭环线程 |
+| 测谎外置接口 | 无外接 / 断连 / 超时 ⇒ 立即暂停并报警（`LIE_DETECT`） |
+| 失焦 / 真人操作 | 默认让权暂停（`INPUT_UNFOCUSED` / `USER_YIELDED`），恢复需显式确认 |
+| 硬件安全壳 | 400ms 看门狗（`WATCHDOG_TIMEOUT_SEC`）、幂等 `cmd_id`、`release_all` 兜底、回执回填预测 |
+
+## 10. 失效码（`core/failcodes.py`）
+
+`STUCK`、`INPUT_UNFOCUSED`、`USER_YIELDED`、`DOUBLE_ZERO_MOTION`、`BOUNDS_REJECTED`、`PROBE_DISAGREE`、`SENSOR_LOST`、`LIE_DETECT`、`HP_EMPTY_ALERT`、`MAP_CHANGED`、`SKILL_TIMEOUT`、`SERIAL_DISCONNECT`、`UNKNOWN`。
+
+会话级告警必须用枚举，禁止自造字符串；`FailCodeAggregator` 做分钟级聚合（时间由调用方传入，保证回放一致）。
+
+## 11. 物理底座与指纹
+
+- 唯一真相源：`config/physics_profile.json`（`schema_version=1`）；
+- 已实测 7 项：`max_speed=125.0`、`push_accel=1400.0`、`drag_accel=800.0`、`jump_speed=555.0`、`gravity=2000.0`、`climb_speed=110.0`、`obs_lag=0.03333333333333333`；
+- 未标定项（`teleport_dist` 等）必须 `value=null` + `source="uncalibrated"`，**禁止填猜测值**（加载器会直接报错）；
+- 缩放规则（`config/physics_resolver.py`）：`speed_pct` 缩放 `max_speed`、`climb_speed`；`jump_pct` 缩放 `jump_speed`；`gravity`/`drag_accel`/`push_accel` 不随 UI 变化；
+- 百分比合法区间 `[10, 300]`，非法/缺失/非数值一律回退 `100` 且 `source="fallback_default"`（Dashboard 必须显式提示，不许静默）；
+- `compute_physics_signature()`：键排序 + 定点格式 + blake2s，输出 10 位十六进制短指纹，跨进程稳定。
+
+## 12. 里程碑
+
+| 阶段 | 目标 | 交付判据 |
+|------|------|----------|
+| **M0**（本次） | 地基与契约 | 目录骨架 + `core/contracts.py` + slots/failcodes/rng + timing/physics + geom_bucket + 文档；`python -m pytest -q` 绿 |
+| **M1** | 感知闭环 | capture 单槽 + perception 快慢线 + world_model 定位/VR 夹边；可产出可回放的 `FramePacket`/`WorldSnapshot` 序列 |
+| **M2** | 路书与执行 | 阶段 A 烘出 `EdgeBook`；skills FSM + decision BT 在单图跑通「走到目标点」 |
+| **M3** | 安全与拟人化 | 安全壳看门狗/Longest-Hold 实测生效；humanize 单调不提速；interrupts 测谎与让权；黑匣子可回放 |
+| **M4** | 记忆与巩固 | `replay_v2` 落盘规范 + consolidator 几何桶汇总 + 人工确认入库流水线 |
+| **M5** | 产品化 | Dashboard 租约与原子热更新、Overlay、开箱即用安装与标定向导 |
+
+## 13. 已知待办与风险
+
+1. 缩放规则（`speed_pct → climb_speed`）为工程假设，需在 M3 用实测数据校验；
+2. `teleport_dist` 未标定，`teleport` 边在 M2 只允许走“显式保守值”或直接禁用；
+3. 单槽抓屏在极端掉帧下的表现需在 M1 用压测确认（参考 `BLACKBOX_TRACE_WINDOW_SEC`）。
+
+## 14. 契约演进待议（M1 前裁定，`SCHEMA_VERSION` 升级时统一处理）
+
+感知侧设计稿（`docs/PERCEPTION_DESIGN.md` §8）对 `FramePacket` / `MobEntity` 提出了更丰富的字段（毫秒单调时间戳、`buffer_id`/`version` 撕裂检测、`pix_fmt`、`bbox`、`reasons` 等）。当前裁定：
+
+| 议题 | 裁定 | 理由 |
+|------|------|------|
+| `mobs_age_ms` 默认值 | **已采纳**：改为 `float \| None = None` | `0.0` 会被误读为“刚刚检测到”，默认值不许撒谎 |
+| 时间戳单位 | **保持 float 单调秒**，不改成 ms 整数 | 换单位是破坏性变更，需与黑匣子/回放一起改；本仓库统一 `*_at` 秒、`*_ms` 毫秒 |
+| `FramePacket` 富字段（撕裂检测/像素格式/ROI） | **暂不并入 schema 1**，M1 定稿后再升 `SCHEMA_VERSION = 2` | 采集侧尚未实现，先冻结最小契约，避免空字段成为事实负担 |
+| 空集与未知的区分（`mobs=()` vs 未知） | **M1 前裁定**，倾向 schema 2 增加显式“未知”表达 | 决策层会据此误判“清图完成”，属语义缺陷而非字段缺失 |
+| `MobEntity` 的 `world_x/world_y` | **不进 schema 1** | 世界坐标只能由 `world_model` 唯一写入，感知层填坐标会破坏铁律三 |

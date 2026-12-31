@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "description": "物理底座唯一真相源。只有 source=实测 的字段才允许参与计算；未标定字段一律 source=uncalibrated 且 value=null，禁止填猜测值。",
+  "units": {
+    "max_speed": "px/s",
+    "push_accel": "px/s^2",
+    "drag_accel": "px/s^2",
+    "jump_speed": "px/s",
+    "gravity": "px/s^2",
+    "climb_speed": "px/s",
+    "obs_lag": "s",
+    "teleport_dist": "px",
+    "air_control_accel": "px/s^2",
+    "climb_mount_tolerance_px": "px",
+    "attack_anim_lock_sec": "s",
+    "mob_hitbox_pad_px": "px",
+    "landing_tolerance_px": "px"
+  },
+  "fields": {
+    "max_speed": {
+      "value": 125.0,
+      "source": "实测"
+    },
+    "push_accel": {
+      "value": 1400.0,
+      "source": "实测"
+    },
+    "drag_accel": {
+      "value": 800.0,
+      "source": "实测"
+    },
+    "jump_speed": {
+      "value": 555.0,
+      "source": "实测"
+    },
+    "gravity": {
+      "value": 2000.0,
+      "source": "实测"
+    },
+    "climb_speed": {
+      "value": 110.0,
+      "source": "实测"
+    },
+    "obs_lag": {
+      "value": 0.03333333333333333,
+      "source": "实测"
+    },
+    "teleport_dist": {
+      "value": null,
+      "source": "uncalibrated"
+    },
+    "air_control_accel": {
+      "value": null,
+      "source": "uncalibrated"
+    },
+    "climb_mount_tolerance_px": {
+      "value": null,
+      "source": "uncalibrated"
+    },
+    "attack_anim_lock_sec": {
+      "value": null,
+      "source": "uncalibrated"
+    },
+    "mob_hitbox_pad_px": {
+      "value": null,
+      "source": "uncalibrated"
+    },
+    "landing_tolerance_px": {
+      "value": null,
+      "source": "uncalibrated"
+    }
+  }
+}

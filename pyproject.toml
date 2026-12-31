@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zdh-v2"
+version = "0.1.0"
+description = "ZDH_V2：纯核心 + 薄外壳的 2D 横版自动化系统（M0 地基与契约）"
+readme = "docs/ARCHITECTURE_V2.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools]
+packages = [
+    "core",
+    "capture",
+    "perception",
+    "world_model",
+    "roadbook",
+    "skills",
+    "decision",
+    "humanize",
+    "memory",
+    "consolidator",
+    "hardware_shell",
+    "interrupts",
+    "ui",
+    "runtime",
+    "firmware",
+    "config",
+    "tools",
+    "docs",
+    "tests",
+]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests"]
+pythonpath = ["."]
