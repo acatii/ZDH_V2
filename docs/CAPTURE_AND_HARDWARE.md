@@ -61,7 +61,7 @@
 - **单槽 = 容量 1 = 永远覆盖**。写入方不因消费方慢而阻塞，读取方永远拿到最新帧，绝不排队（避免"积压 5 帧旧画面"导致的决策滞后）。
 - 单槽由一把互斥锁保护引用赋值 + 一个 `Condition` 用于可选等待；写路径临界区只做指针交换，不做拷贝。
 - 帧缓冲**池化复用**（DXGI staging 纹理池 2~3 张），不在每帧 `malloc`，避免 GC 与内存抖动。
-- 帧年龄门限：`frame_age_ms = now - frame.ts_qpc` 超过 `max_frame_age_ms`（建议默认 **200ms**，可配）时，`step()` 必须拒绝基于该帧做出按键决策，并上报 `L1 软暂停`（见 §2）。
+- 帧年龄门限分两档：**精确动作门限** `max_frame_age_ms`（默认 **200ms**）——超过即 `step()` 拒绝基于该帧做出精确坐标类按键决策；**暂停门限** `pause_frame_age_ms`（默认 200ms，降级到兜底后端时放宽到 400ms，见 §1.4）——超过即上报 `L1 软暂停`（见 §2）。
 
 ### 1.2 数据结构契约
 
@@ -411,6 +411,7 @@ magic(4) | version(2) | width(2) | height(2) | stride(2) | fmt(2)
 - 固件：400ms 无合法帧 → 全松键 + 进入 safe 状态（收 `ping`/`hello` 方可恢复），并把 `watchdog_trips += 1` 记录在 `DIAG?` 中。
 - host 侧：连续 3 次 ping 无 `pong`（即 ~300ms）→ `L1`；500ms 无 pong → 视为设备离线，`L2` + 报警，并尝试重连（不阻塞 FSM）。
 - 心跳报文必须与动作指令走**同一队列**（保证顺序与"最后心跳即最后动作"的一致性），但 ping 队列繁忙时允许合并（丢中间心跳、保留最新的一个）。
+- **`ping` 与 `renew_hold` 职责不可互换**：`ping`（100ms）只证明"链路活着"，**不延长任何键的按住窗口**；键窗口的延长只由 `renew_hold`（500ms，§3.5.1）负责。反过来，`renew_hold` 也不能替代链路心跳——否则一个长按就会把"host 已死"的事实掩盖 3s。
 
 ### 3.7 `DIAG?` 健康查询
 
@@ -573,7 +574,7 @@ class InterruptCapabilities:
 
 - `ShellHealth`：`connected`、`port`、`last_pong_age_ms`、`reconnect_count`、`queue_depth`、`shadow_mismatch`（影子状态与 `key_mask` 是否一致）。
 - `SafetyLevel` 枚举：`L0/L1/L2/L3`，由 `core` 持有、`capture` / `hardware_shell` / `interrupts` 均可**上报触发器**但只有安全模块能改等级。
-- `HeldKeyShadow`：`{key: press_ts}` + `renew(key)` + `expire_scan()`，供 §3.5 复用。
+- `HeldKeyShadow`：`{key: HoldState(press_ts, hold_deadline, renewable, last_renew_ts)}` + `renew(key)` + `expire_scan()`，供 §3.5 / §3.5.1 复用。
 
 ### 5.4 不建议放进 contracts 的东西
 
@@ -641,3 +642,4 @@ M1 只要 #1 ~ #4 即可开工（写仿真器 + 协议层骨架）；#5 ~ #8 在
 | 版本 | 日期 | 说明 |
 | --- | --- | --- |
 | v0.1-draft | 2026-12-31 | M0 初稿：FrameSource 契约与降级链、输入让权、硬件安全壳、interrupts 抽象、contracts 补充建议、旧固件资料清单 |
+| v0.2-draft | 2026-12-31 | M0 拍板落地：①兜底后端降级不再强制锁 `L1`，改告警 + 降频 + 放宽 `pause_frame_age_ms`，判据为实测帧率/黑屏/失焦（§1.4/§1.7/§2.2/§7）；②保留固件 3000ms 硬上限，>3s 蓄力由 host 500ms `renew_hold` 续命（§3.5/§3.5.1）；③新增 N3 `charge_keys` ↔ `movement/expect_hold_ms` 协议映射表与 wire 字段结论（§3.5.2） |
