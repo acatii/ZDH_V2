@@ -179,7 +179,9 @@ guard <= FW_KEY_HARD_MAX_MS                    # 不得越过固件单键硬上�
 - `priority` 由 decision 给出，安全壳只认数值，不认来源（`trigger_source` 仅用于日志与回填）；
 - 数值上限收口在 `config/timing.py`：`DEFAULT_MAX_HOLD_GUARD_MS=1200`、`CHARGE_GUARD_CEIL_MS=3000`、
   `FW_KEY_HARD_MAX_MS=3000`（固件硬上限镜像，不可下调、不可关闭）。`core` 层只做结构性校验（不 import `config`），
-  数值上限由 `hardware_shell` 在 M3 执行。
+  数值上限由边界层 `hardware_shell/guard.py::validate_hold_guard()`（`0 < guard <= CHARGE_GUARD_CEIL_MS`，
+  越界抛 `HoldGuardError`，不静默夹取）与 `plan_hold_guard()`（按 `expect_hold_ms + charge_grace_ms` 规划，
+  超上限要求拆段而非降上限）执行。
 
 ## 6. `drop_down` 三段下跳时序
 

@@ -620,6 +620,71 @@ def test_m0_2_coerced_unknown_flows_into_aggregator() -> None:
 
 
 # --------------------------------------------------------------------------------------
+# M0-2 接线复核：runtime/adapters.failcodes_from_snapshot 是边界转换的唯一调用点
+# --------------------------------------------------------------------------------------
+
+
+class _BrokenNames:
+    """模拟对端实现变化：names() 直接抛异常，适配层必须吞掉而不是打断主循环。"""
+
+    def names(self):
+        raise RuntimeError("peer changed its shape")
+
+
+def _fake_perception(degraded_reasons, anomaly_names, reason_values) -> object:
+    class _Snap:
+        pass
+
+    snap = _Snap()
+    snap.degraded = type("D", (), {"reasons": degraded_reasons})()
+    snap.anomalies = type("A", (), {"names": lambda self=None: list(anomaly_names)})()
+    snap.reasons = {"r": type("V", (), {"value": value})() for value in reason_values}
+    return snap
+
+
+def test_m0_2_wiring_converts_diagnostic_names_in_first_seen_order() -> None:
+    """边界接线：诊断名 → FailCode，去重保序（回放可复现）。"""
+    from runtime.adapters import failcodes_from_snapshot
+
+    snap = _fake_perception(
+        degraded_reasons=["SENSOR_LOST", "low_contrast"],
+        anomaly_names=["MAP_CHANGED", "low_contrast"],
+        reason_values=["stuck"],
+    )
+    assert failcodes_from_snapshot(snap) == (
+        FailCode.SENSOR_LOST,
+        FailCode.MAP_CHANGED,
+        FailCode.STUCK,
+    )
+
+
+def test_m0_2_wiring_drops_unknown_noise_instead_of_alarming() -> None:
+    """无法归类的诊断名不得冒充 `UNKNOWN` 报警（否则聚合器被噪声淹掉）。"""
+    from runtime.adapters import failcodes_from_snapshot
+
+    snap = _fake_perception(
+        degraded_reasons=["low_contrast", "roi_clipped"],
+        anomaly_names=["nametag_missing"],
+        reason_values=["blur"],
+    )
+    assert failcodes_from_snapshot(snap) == ()
+
+
+def test_m0_2_wiring_survives_broken_or_missing_snapshot() -> None:
+    """对端结构变化/无快照都不得抛错：返回空元组，主循环继续跑。"""
+    from runtime.adapters import failcodes_from_snapshot
+
+    assert failcodes_from_snapshot(None) == ()
+
+    class _Snap:
+        degraded = None
+        anomalies = _BrokenNames()
+        reasons = None
+
+    assert failcodes_from_snapshot(_Snap()) == ()
+
+
+# --------------------------------------------------------------------------------------
 # M0-5 ReplayRecord 脏标记一致性
 # --------------------------------------------------------------------------------------
 
