@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
-from typing import Callable, Protocol
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Protocol
 
+from config.physics_resolver import resolve_physics
 from config.timing import FRAME_DT_SEC, FRAME_HZ
 from core.contracts import FramePacket, WorldSnapshot
 from core.failcodes import FailCode
+from runtime.adapters import failcodes_from_snapshot
 from runtime.recording import ReplayTrace, snapshot_digest
 from world_model.inputs import FastView, LocalizationInputs, SlowView, WorldModelConfig
 from world_model.model import WorldModel, inputs_from_frame
@@ -42,6 +44,14 @@ class SlowLinePort(Protocol):
 
     def latest(self) -> SlowView | None:
         """返回最新慢线结果；不可用返回 None。"""
+        ...
+
+
+class PerceptionSnapshotPort(Protocol):
+    """感知快照端口：用于取诊断信息（失效码），字段按 duck typing 读取。"""
+
+    def latest_snapshot(self) -> Any | None:
+        """返回最新感知快照对象；不可用返回 None。"""
         ...
 
 
@@ -76,14 +86,20 @@ class Runner:
         frame_source: FrameSourcePort,
         fast_line: FastLinePort | None = None,
         slow_line: SlowLinePort | None = None,
+        snapshot_source: PerceptionSnapshotPort | None = None,
         map_id: str = "",
+        physics_signature: str | None = None,
         record: bool = True,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
+        # 物理指纹由 runtime 注入并透传：None = 尚未接线，绝不写空串（B2）
+        if physics_signature is not None:
+            config = replace(config, physics_signature=physics_signature)
         self._model = WorldModel(config, map_id=map_id)
         self._frame_source = frame_source
         self._fast_line = fast_line
         self._slow_line = slow_line
+        self._snapshot_source = snapshot_source
         self._map_id = map_id
         self._record = record
         self._clock = clock
@@ -91,6 +107,19 @@ class Runner:
         self._inputs: list[LocalizationInputs] = []
         self._digests: list[str] = []
         self._snapshots: list[WorldSnapshot] = []
+
+    @staticmethod
+    def resolve_physics_signature(
+        speed_pct: object = 100.0,
+        jump_pct: object = 100.0,
+        *,
+        path: str | None = None,
+    ) -> str:
+        """阶段 A 接线点：用 `config.physics_resolver` 解出真实指纹交给 `Runner`。
+
+        用法：`Runner(cfg, physics_signature=Runner.resolve_physics_signature(120, 100), ...)`。
+        """
+        return resolve_physics(speed_pct, jump_pct, path=path).physics_signature
 
     # ---- 只读属性 ----
 
@@ -139,6 +168,9 @@ class Runner:
             slow=slow,
         )
         snapshot = self._model.update(inputs)
+        if self._snapshot_source is not None:
+            # 感知侧的诊断名 → FailCode 的边界转换只发生在这里（coerce_failcode 的唯一调用点）
+            self._model.report_failcodes(failcodes_from_snapshot(self._snapshot_source.latest_snapshot()))
         self._stats.snapshots += 1
         if self._record:
             self._inputs.append(inputs)

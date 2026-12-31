@@ -252,7 +252,8 @@ class WorldSnapshot:
     mp_ratio: float | None = None
     energy: float = 0.0
     rest_state: RestState | str = RestState.ACTIVE
-    physics_signature: str = ""
+    # None = 尚未接入物理底座（明确“未知”）；绝不允许用空串冒充“已确定”。
+    physics_signature: str | None = None
     platform_mob_density: Mapping[int, float] = field(default_factory=dict)
     prediction: MotionPrediction | None = None
 

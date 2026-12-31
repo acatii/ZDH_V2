@@ -103,7 +103,7 @@ StepOutput = step(snapshot: WorldSnapshot, edge_book: EdgeBook, config: StepConf
 | `MobEntity` | perception | 单只怪物（含 `conf` 与 `detected_at` 新鲜度）；`x`/`y` 可为 `None`＝该维度不可信，下游忘判空会直接 `TypeError` |
 | `WorldState` | world_model | 当前位姿与定位质量（`loc_source` / `vr_clamped_*` / `probe_y_disagreement` / `teleport_expected`） |
 | `MotionPrediction` | world_model | 决策前预测，决策层禁止自行外推 |
-| `WorldSnapshot` | world_model | 唯一只读黑板（含 `energy` / `rest_state` / `physics_signature` / `platform_mob_density` / `prediction`） |
+| `WorldSnapshot` | world_model | 唯一只读黑板（含 `energy` / `rest_state` / `physics_signature` / `platform_mob_density` / `prediction`）；`physics_signature=None` 表示**尚未接入物理底座**，禁止用空串冒充“已确定” |
 | `EdgeSummary` | roadbook | 目录面：决策层批量扫描用 |
 | `EdgeSpec` | roadbook | 细则面：执行层消费的完整边参数（含 `takeoff_window`、`landing_range`、`dynamic_sensitivity`、`can_drop_down`、`geom_key`） |
 | `EdgePrecondition` | roadbook | 边的静态前置条件（`tag` + `details`） |

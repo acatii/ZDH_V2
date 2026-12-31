@@ -1,7 +1,7 @@
 # ZDH_V2 测试与验收计划（M1~M5 可量化口径）
 
 > 维护者：测试与数据分析（测试/机制/数据）
-> 基线：`main` @ `4adaa20`（M0 + M0.1 复审整改；M0 骨架起点为 `9edffc9`）
+> 基线：`main` @ `7c66428`（M1 第一批合入；M0 骨架起点 `9edffc9`，M0.1 复审 `4adaa20`）
 > 定位：**本文是唯一的验收口径。** 任何“跑通了”“感觉快了”都不算通过，只有本文指标达到阈值并留下证据才算通过。
 > 权限边界：测试侧只写 `tests/` 与本文；发现核心业务代码缺陷**一律退回核心架构修复**，测试侧只保留现场（replay 片段 + 日志 + 复现步骤），不改业务代码。
 
@@ -11,8 +11,8 @@
 
 | 里程碑 | 状态 | 阻断项 |
 |--------|------|--------|
-| M0 地基与契约 | ✅ 通过（M0 + M0.1 复审） | 无（`python -m pytest -q` @ `4adaa20` → 194 passed） |
-| M1 感知闭环 | ⬜ 未开始 | 采集/感知/世界模型尚无实现，本计划指标待建 |
+| M0 地基与契约 | ✅ 通过（M0 + M0.1 复审） | 无（`python -m pytest -q` 当前 → 454 passed，含 `tests/` 378 + `ui/tests` 76） |
+| M1 感知闭环 | 🟡 部分通过 | L1 离线 6 项（M1-3/6/7/9/10/11）已达成；M1-1/2/4/5/8 需实机采集（见 §3.2） |
 | M2 路书与执行 | ⬜ 未开始 | `teleport_dist` 等 6 项未标定 ⇒ 传送边必须禁用 |
 | M3 安全与拟人化 | ⬜ 未开始 | 物理缩放规则（`speed_pct → climb_speed`）为工程假设，需本阶段实测裁决 |
 | M4 记忆与巩固 | ⬜ 未开始 | `replay_v2` 落盘格式未定稿 |
@@ -37,27 +37,26 @@
 3. **不猜参数**：缺少标定值的项（如 `teleport_dist`）在测试里只能用“功能被禁用/回退”的断言，绝不写猜测阈值。
 4. **只测不改**：测试侧不修业务代码；缺陷退回核心架构，并附最小复现。
 
-### 1.3 M0 / M0.1 基线结果（实跑记录）
+### 1.3 基线结果（M0 → M1 第一批，实跑记录）
 
-当前基线（`4adaa20`，M0.1 收尾后）：
+当前基线（`7c66428` + 工作区未提交改动，测试第二批 + B1 补齐后）：
 
 ```
 $ python -m pytest -q
-........................................................................ [ 37%]
-........................................................................ [ 74%]
-..................................................                       [100%]
-194 passed in 1.72s
+454 passed in 9.72s
 ```
 
-- `tests/test_m0_contracts.py`：48 个用例（M0 原 27 + 评审整改 11 + M0.1 本轮 10）。
-- `tests/test_m0_smoke.py`：146 个用例（54 个测试函数；M0 阶段新增，M0.1 由核心架构随 `charge_keys` / 坐标可空同步适配，测试侧未再改动）。
-- 合计 **194 passed，零 skip、零 xfail**。
-- 历史沿革：M0 首次验收 = 173 passed（27 + 146，commit `9edffc9`）；M0.1 两轮整改（`6d270a6`、`4adaa20`）= 194 passed。
-- 耗时随机器与字节码缓存波动（首次 8.32 s / 复跑 1.7 s 量级），**通过判据只看 passed 数与 0 skip/0 xfail，不看秒数**。
-- 运行环境：Windows / Python 3.11+ / pytest ≥ 7，`pyproject.toml` 已设 `pythonpath=["."]`、`testpaths=["tests"]`。
-- 零 IO 声明：仅 `test_m0_smoke.py` 读取 `config/physics_profile.json` 做真相源校验，其余全部内存对象。
+- 用例分布（`tests/` 共 378）：`test_m0_contracts` 48、`test_m0_smoke` 146、`test_m1_capture_core` 14、`test_m1_capture_frame` 12、`test_m1_capture_live_win32` 8、`test_m1_capture_safety` 12、`test_m1_capture_service` 7、`test_m1_perception` 37、`test_m1_shell_invariants` 15（B1 新增）、`test_perception_*` 79；另 `ui/tests` **76**。
+- 合计 **454 passed，零 skip、零 xfail**。
+- 历史沿革：M0 首验 173（`9edffc9`）→ M0.1 194（`6d270a6`/`4adaa20`）→ M1 第一批 326（`7c66428`）→ 测试第二批 363（仅 `tests/`）→ 本批 378（`tests/`）+ 76（`ui/tests`）= **454**。
+- ✅ **门禁缺口已修复**：上一版指出的 `testpaths=["tests"]` 漏跑 `ui/tests`（76 项）已在工作区 `pyproject.toml` 改为 `testpaths = ["tests", "ui/tests"]`（尚未提交），本次全量 454 已真实覆盖 UI 租约/Overlay/遥测。
+- 耗时随机器与字节码缓存波动，**通过判据只看 passed 数与 0 skip/0 xfail，不看秒数**。
+- 运行环境：Windows / Python 3.11+ / pytest ≥ 7，`pyproject.toml` 已设 `pythonpath=["."]`。
+- 零 IO 声明：仅 `test_m0_smoke.py` 读取 `config/physics_profile.json` 做真相源校验；M1 用例全部内存对象、不建窗口、不开 GPU、不读真实时钟。
 
-冒烟/契约覆盖矩阵（合计 194 用例；未标注文件的均在 `tests/test_m0_smoke.py`）：
+**时间敏感用例加固（UI 侧反馈的抖动）**：`test_latest_applies_precise_action_age_gate` 原写法用真实时钟 + `sleep(0.05)`，全量并行时采集线程可能在这 50ms 内插进一帧新帧（帧年龄≈0）导致偶发失败。现改为注入可控时钟 `_StepClock`（冻结 + 显式 `advance`），并**先停线程再推进时钟**，年龄完全由测试决定：`age == limit` 不算过期、`age > limit` 必过期。单跑 8 次 + 全量 3 次全绿，未改任何业务逻辑。
+
+M0 冒烟/契约覆盖矩阵（194 用例；未标注文件的均在 `tests/test_m0_smoke.py`）：
 
 | 验收要求 | 覆盖用例（`tests/test_m0_smoke.py`） | 关键断言 |
 |----------|--------------------------------------|----------|
@@ -76,23 +75,56 @@ $ python -m pytest -q
 
 > 字段快照门禁的升版判据以 `docs/ARCHITECTURE_V2.md §4.1` 为准：首次产生 `replay_v2` 落盘前可就地修订字段而不升版；`ReplayRecord` 字段变更无论是否落盘**必须**升版。改字段却没同步 `EXPECTED_FIELDS`，`pytest` 必红——这是该判据的执行闸。
 
-### 1.4 M0 遗留问题台账（M0.1 @ `4adaa20` 复核后）
+### 1.4 M0 遗留问题台账（M1 第一批 @ `7c66428` 复核后）
 
 | # | 状态 | 问题（复核后表述） | 证据 | 影响面 | 建议 / 处置 |
 |---|------|--------------------|------|--------|-------------|
 | M0-1 | ✅ 已关闭（取消契约，2026-12-31 拍板） | 原问题：任务书提到 `TaskItem` 契约，但 `core/contracts.py` 与 `ARCHITECTURE_V2 §4` 均无此项。**拍板结论**：正式取消 `TaskItem`，**不新增**进 `core/contracts.py`；跨模块交互统一走 `EdgeBook` + `SkillRequest`/`SkillOutcome` + `StepOutput`；M2 `decision/` 若需多步队列，先用**模块内私有结构**（不出包、不被其他模块 import） | 拍板前核对：`__all__` 27 个公开名 / 19 份 dataclass 契约，全仓 `grep TaskItem` 无命中 | 无（原“契约缺失”疑虑消除，反而少一层共享可变状态） | 关闭。守门：M2 若真出现跨模块共享队列需求，必须重新立项评审（按 `ARCHITECTURE_V2 §4.1` 判据决定是否升版），不得用私有结构夹带跨模块状态 |
-| M0-2 | 🔵 开放 | `core/failcodes.py` 仍无“未知码 → `UNKNOWN`”的强转函数，`FailCodeAggregator.record()` 收到字符串直接 `TypeError` | `test_aggregator_rejects_unknown_code_type`、`test_failcode_has_unknown_fallback_member`（M0.1 未改动该模块） | 若 M3 后存在外部来源（串口/下位机日志字符串）直接喂聚合器，会抛异常打断 60Hz 闭环 | M1 前补 `coerce_failcode(raw) -> FailCode`（未知落 `UNKNOWN` 并记 `dirty_reasons`），或明确规定“聚合器只接受枚举”并在边界层拦住 |
+| M0-2 | 🟡 部分关闭（`7c66428`） | `coerce_failcode(raw)` **函数已实现**（枚举原样返回；字符串先精确、再 `upper()` 容忍大小写与首尾空白；其它类型落 `UNKNOWN`，绝不抛错）。**调用点接线待 M1 复核**：全仓 `grep coerce_failcode` 目前只有定义处与测试，业务侧尚无调用方（串口/硬件/UI 边界层尚未接线） | 回归用例：`tests/test_m1_perception.py::test_m0_2_coerce_failcode_never_raises`（13 组输入）、`..._coerced_unknown_flows_into_aggregator` | 函数侧风险已消除；接线前若外部字符串仍直奔 `FailCodeAggregator.record()` 会抛 `TypeError` 打断闭环 | M1 复核动作：在串口日志/硬件回执/UI 通知三个边界各接一次 `coerce_failcode`，并在接线用例里断言"未知串→`UNKNOWN`→聚合器不抛错"；接线完成后本行才可置 ✅ 已关闭 |
 | M0-3 | 🔵 开放（建议维持） | `LatestSlot` 仍无时间戳/TTL，“过期”只能靠 `invalidate()` + `version` 判断 | `test_latest_slot_read_does_not_clear`、`..._invalidate_makes_value_stale`；`core/slots.py` 自 `9edffc9` 未变 | 感知侧若需“帧年龄”判断，必须读 `FramePacket.captured_at`，槽本身不给答案 | 维持现状（槽只管搬运，年龄由字段算）；若 M1 出现“消费端忘了看新鲜度”类缺陷，再评估加 `put(value, at)` |
 | M0-4 | 🔵 开放（待实机） | 物理缩放规则仍是工程假设：`speed_pct → max_speed/climb_speed`、`jump_pct → jump_speed`，`gravity/drag_accel/push_accel` 不随 UI 变化（`config/physics_resolver.py` 自 `9edffc9` 未变） | `test_legal_percent_scales_only_documented_keys` 只锁定“当前实现如此”，不能证明“游戏真的如此” | 假设错误 ⇒ 所有路书 `takeoff_window`/`landing_range` 与桶内参数整体失真 | M3 用实机实测裁决（方法见 §5.1）；校验不通过则改缩放规则并同步本文与测试 |
-| M0-5 | 🔵 开放 | `ReplayRecord.__post_init__` 仍只做 tuple 冻结：`dirty=True` 但 `dirty_reasons=()` 仍能构造成立（M0.1 未处理） | `test_replay_record_dirty_has_no_default` 只验证 `dirty` 无默认值 | M4/M5 依赖 `dirty_reasons` 做样本审计与丢弃原因分布，缺失原因会变成“不知道为什么脏” | `__post_init__` 增加断言：`dirty=True ⇒ dirty_reasons 非空`、`dirty=False ⇒ 为空`；按 §4.1「仅加校验不改字段 ⇒ 不升版」处理 |
+| M0-5 | ✅ 已关闭（`7c66428`） | 原问题：脏标记与原因不一致也能构造成功。修复：`ReplayRecord.__post_init__` 双向校验——`dirty=True` 却无原因 ⇒ `ValueError("dirty=True 时 dirty_reasons 不得为空")`；`dirty=False` 却带原因 ⇒ `ValueError("必须为空")` | 回归用例：`tests/test_m1_perception.py::test_m0_5_dirty_flag_and_reasons_must_agree`、`..._dirty_reasons_are_frozen` | M4/M5 的样本审计链路（“这条回放能不能进长期库”）有了硬保证 | 关闭。按 `ARCHITECTURE_V2 §4.1`「仅加校验不改字段 ⇒ 不升版」处理 |
 | M0-6 | ✅ 已关闭 | 原问题：`ShellCommand` 未强制 `hold_exempt_keys ⊆ desired_holds`，也未与 `charge` 语义绑定 | 修复：`6d270a6` 新增 `charge_keys` 并强制 `hold_exempt_keys ⊆ charge_keys ⊆ desired_holds`；`4adaa20` 追加 `pulses` 与 `desired_holds` 互斥。回归用例：`test_shell_command_rejects_exemption_without_charge_semantics` / `_rejects_charge_key_that_is_not_held` / `_rejects_exempt_key_outside_charge_keys` / `_accepts_bound_charge_exemption` / `_rejects_pulse_overlapping_held_key` / `_allows_pulse_on_key_not_held` | 原安全风险（免绕过 400ms 看门狗）已消除 | 关闭。遗留口径：M3 需审计“唯一构造点”，运行期出现任何 `try/except ValueError` 吞掉拒绝即视为新缺陷（见 §5 M3-10） |
 
-> 说明：M0-2~M0-5 仍开放，且均不构成 M0 退出阻断（当前无调用方），但必须在 M1 设计评审前裁定，否则会以“边界层语义不明”的形态进入运行期。M0-1 已由 2026-12-31 拍板关闭（正式取消 `TaskItem`）；M0-6 已由 `6d270a6` 关闭、`4adaa20` 加固。
+> 说明：M0-3（`LatestSlot` 无 TTL，`core/slots.py` 自 `9edffc9` 未变）与 M0-4（物理缩放仍为工程假设，`config/physics_resolver.py` / `physics_profile.json` 自 `9edffc9` 未变）仍开放，均不构成 M0 退出阻断；M0-4 的实机裁决挂在 M3（§5.1）。**M0-1（拍板取消 `TaskItem`）、M0-2（`coerce_failcode`）、M0-5（脏标记双向校验）、M0-6（指令优先级护栏）均已关闭。**
+
+### 1.5 M1 第二批覆盖矩阵（`tests/test_m1_perception.py`，37 用例）
+
+| 指标 | 用例 | 关键断言 / 结论 |
+|------|------|------------------|
+| M1-3 单槽零积压 | `test_m1_3_single_slot_never_backlogs_after_100_writes`、`test_m1_3_capture_chain_writes_exactly_one_frame_per_grab` | 写 100 帧只留最后 1 帧、`version` 严格 +1、覆盖返回旧帧；采集链 100 次 grab → 恰好 100 次投槽（`frame_seq == 100`），无隐性队列 |
+| M1-6 探测分歧 | `test_m1_6_probe_disagreement_is_quantified_and_flagged`（7 组边界：0 / 6.0 / 6.1 / 15.9 / 16.0 / 16.1 / 40）、`..._over_threshold_alert_recall_is_100_percent` | `probe_y_disagreement` 逐帧等于注入差值；≤ `probe_agree_tol_px` 融合、超容差按可信度选边（禁止平均糊过去）、> `probe_disagree_fail_px` 必报 `PROBE_DISAGREE`；持续超阈 100 帧 = 100 次告警（召回 100%） |
+| M1-7 失焦/黑屏 | `test_m1_7_black_surface_luma_judge_recall_100_percent`、`..._capture_chain_flags_black_and_bright_frames_correctly`、`..._focus_loss_detected_on_every_transition`、`..._user_yield_is_reported_once_per_transition` | 亮度判据 100/100 召回、100/100 亮帧零误报；采集链黑帧 100/100 标 `is_black`；50 次失焦全检出且持续失焦不重复刷码；让权仅在状态翻转时报一次 |
+| M1-9 双跑一致 | `test_m1_9_double_run_produces_identical_snapshots`、`..._snapshot_sequence_covers_key_branches` | 90 帧覆盖 FUSED/FAST/SLOW/DEAD_RECKON/夹边/传送/未知怪 全分支；两遍 `WorldSnapshot` 逐帧 diff = 0、失效码序列相同；并反向确认场景确实走到各分支（防“两边都没跑”的假通过） |
+| M1-10 换图 | `test_m1_10_map_change_detected_within_three_frames_and_reanchored`、`..._without_probe_falls_back_to_spawn` | `MAP_CHANGED` 1 帧内出现（满足 ≤3 帧门限）、同图不重复报、重锚到本帧慢线探针且速度清零；无探针时回出生点、`loc_source=none`、`confidence=0` |
+| M1-11 坐标不可信 | `test_m1_11_none_coordinates_never_silently_become_zero`（100 次注入）、`..._fail_loudly_downstream`、`..._mobs_unknown_versus_empty_is_distinguishable` | `x/y=None` 原样透传、零 `None→0`；平台密度只按 `platform_id` 统计，不受坐标缺失影响；下游算术直接 `TypeError`；`mobs=()` + `mobs_age_ms=None` 才是“未知”（不冒充清图完成） |
+| M0-2 回归 | `test_m0_2_coerce_failcode_never_raises`（13 组）、`..._coerced_unknown_flows_into_aggregator` | 枚举 / 大小写 / 首尾空白 / 未知串 / `None` / 数字 / `bytes` 全部收敛到枚举，未知落 `UNKNOWN` 且不抛错 |
+| M0-5 回归 | `test_m0_5_dirty_flag_and_reasons_must_agree`、`..._dirty_reasons_are_frozen` | 两种不一致组合均 `ValueError`；一致组合正常构造；`dirty_reasons` 冻结为 tuple |
+
+### 1.6 B1 指令安全不变量覆盖矩阵（`tests/test_m1_shell_invariants.py`，15 用例 / 12 条场景）
+
+审查意见 B1：新增安全不变量必须有**正负用例**，否则"校验存在"与"校验生效"无法区分。全部为构造期断言，不改业务代码。
+
+| # | 场景 | 期望 | 用例 |
+|---|------|------|------|
+| 1-4 | `release_all=True` 且 `desired_holds` / `pulses` / `charge_keys` / `hold_exempt_keys` **任一非空** | `ValueError("release_all=True 时这些字段必须为空")` | `test_release_all_rejects_non_key_fields`（参数化 4 组） |
+| 5 | `release_all=True` 且四项全空 | 构造通过，四字段均为 `()` | `test_release_all_with_all_key_fields_empty_is_accepted` |
+| 6 | `release_all=True` 携带 `priority` / `trigger_source` / `raw_pin_level` / `issued_at` | 构造通过（元信息不受限，急停必须能带触发源） | 同上 |
+| 7 | `release_all=True` 同时违反子集/豁免/guard 规则 | 先报 `release_all` 的错（短路优先，避免误诊） | `test_release_all_short_circuits_before_subset_rules` |
+| 8 | `hold_exempt_keys` 非空但 `max_hold_guard_ms=0` | `ValueError("max_hold_guard_ms 必须 > 0")` | `test_exemption_without_guard_is_rejected` |
+| 9 | 未声明 `charge_keys` 就豁免 | 先报"只能豁免已声明为 charge 语义的键" | `test_exemption_without_charge_semantics_is_rejected_first` |
+| 10 | `max_hold_guard_ms<0`（-1 / -1200） | `ValueError("不得为负")` | `test_negative_guard_is_rejected`、`test_negative_guard_is_rejected_for_any_value`（参数化 2 组） |
+| 11 | `max_hold_guard_ms=0` 且无豁免（普通按住） | 构造通过 | `test_zero_guard_without_exemption_is_accepted`、`test_default_command_is_accepted` |
+| 12 | 合法 charge（豁免 + `guard=1200` + 合法子集链）/ 脉冲键与按住键不同 | 构造通过 | `test_valid_charge_command_is_accepted`、`test_pulse_and_hold_mix_on_distinct_keys_is_accepted` |
+
+**复用标注（不重复造用例）**：
+
+- `ReplayRecord` 脏标记**双向**校验：已由 `tests/test_m1_perception.py::test_m0_5_dirty_flag_and_reasons_must_agree` 覆盖（`dirty=True` 无原因、`dirty=False` 带原因 两个方向）。
+- `coerce_failcode` 六态：已由 `tests/test_m1_perception.py::test_m0_2_coerce_failcode_never_raises` 覆盖，且实测 13 组输入 ⊇ 审查要求的六态（枚举原样 / 精确串 / 空白与大小写 / 未知串 / `None` / 非字符串类型）。
 
 ---
 
 ## 2. 指标通用定义
-
 - **成功率**：`成功次数 / 尝试次数`；同时给出 `beta_smooth_rate(成功, 尝试)`（Beta(1,1) 平滑）用于小样本比较。
 - **分位数**：`p50 / p95 / p99`，样本量 `n ≥ 200` 才允许报 p99。
 - **置信区间**：bootstrap 1000 次重采样；按**桶/会话**聚类重采样，禁止按帧重采样（帧间强相关，会低估方差）。
@@ -131,6 +163,35 @@ $ python -m pytest -q
 | **L3 强制抬键优先于 `charge` 豁免** | `max_hold_guard_ms` 是**硬上限**：按住时长超过 guard 必须强制抬键，`charge_keys` / `hold_exempt_keys` **不能突破**；豁免只免除「常规 Longest-Hold 误杀」，不免除上限 | 离线序列：按住至 guard+1 帧时，理想输出必须为抬键，0 组出现「仍在按住」；反向：合法蓄力（≤ guard）误杀次数 = 0 |
 
 > 待 core 裁定（M1 评审前给结论）：`max_hold_guard_ms = 0` 的语义是「无上限」还是「未声明」。若裁定「无上限」，则 charge 指令必须显式给非零 guard，否则 L3 恒不可满足；若裁定「未声明即非法」，则应在 skills 侧构造点做校验。本文按「charge 指令必须显式非零 guard」预留验收口径。
+
+### 3.2 M1 验收状态与实机待补测清单（@ `7c66428`）
+
+**已达成（离线可判定，证据见 §1.5）**
+
+| 指标 | 状态 | 一句话证据 |
+|------|------|-----------|
+| M1-3 单槽积压 | ✅ 已达成 | 写 100 帧零积压；采集链 grab ↔ 投槽 1:1 |
+| M1-6 探测分歧 | ✅ 已达成 | 7 组边界正确；持续超阈 100 帧 → 100 次告警 |
+| M1-7 失焦/黑屏 | ✅ 已达成（离线层） | 亮度判据 100/100；采集链黑帧 100/100；失焦/让权逐次告警 |
+| M1-9 回放一致 | ✅ 已达成（离线双跑） | 90 帧全分支 `WorldSnapshot` diff = 0 |
+| M1-10 换图 | ✅ 已达成 | 1 帧内报 `MAP_CHANGED`（≤3 帧门限），重锚与清零正确 |
+| M1-11 坐标不可信 | ✅ 已达成 | 100 次 `None` 注入，零 `None→0` 静默转换 |
+
+**待实机（L3，本轮无法离线证明，禁止用假数据代替）**
+
+| 指标 | 待补前提 | 建议采集方式 | 判定 |
+|------|----------|--------------|------|
+| M1-1 抓屏耗时 | 真窗口 + 真实 DXGI/GDI 后端（`capture/backends/*` 已就绪） | 黑匣子逐帧埋点，分后端各出一份 | p95 ≤ 6.0 ms |
+| M1-2 帧率稳定性 | 同上，连续 10 分钟 | `FramePacket.frame_seq` 差分 | 有效帧率 ≥ 58 fps；`>33ms` 间隔 ≤ 0.5% |
+| M1-4 定位精度 | 人工标注真值 ≥ 500 帧 / 3 张图 | 静止段 + 匀速段分别统计 | 静止 p95 ≤ 1 px；匀速 MAE ≤ 2 px |
+| M1-5 VR 夹边 | 到达左右边界的标注片段 ≥ 200 次 | 边界事件逐一核对 | 误夹 ≤ 0.1%；漏夹 ≤ 0.5% |
+| M1-8 感知时延 | 真模型/真后端 + `hub` 埋点 | 快线/慢线各 ≥ 1000 帧 | 快线 p95 ≤ 4 ms；慢线 p95 ≤ 30 ms |
+
+补充说明：
+
+- M1-7 本轮验证的是**采集层亮度判据 + 采集链标记**；感知层 `sentinel` 的 `BLACK_SCREEN → SENSOR_LOST` 已有单测（`tests/test_perception_fast.py`），但"连续黑屏到告警"的端到端时延仍需实机确认。
+- M1-9 的"同标定"在离线用同一份 `WorldModelConfig` 表达；实机需用同一份 calib JSON（`perception/calib/calib_win10_1280x720_100pct_default.json`）再跑一遍确认。
+- **实机项未完成前，M1 不得标记“整体通过”**（当前状态：L1 离线 6 项达成，L3 五项待补）。
 
 ---
 
@@ -341,5 +402,6 @@ A/B 必须**对同一批输入双跑**：同 replay 片段、同 `rng_seed`、�
 | 2026-12-31 | v1.0 | 建立 M1~M5 量化验收口径；M5 A/B 口径定稿（`physics_only` vs `with_priors`）；M0 基线 173 passed 落档 | M0 验收（commit `9edffc9`） |
 | 2026-12-31 | v1.1 | 基线改为 `4adaa20` + 194 passed（`test_m0_contracts` 48 / `test_m0_smoke` 146）；M0-6 标记已关闭（`6d270a6` 关闭、`4adaa20` 加固 `pulses`/`desired_holds` 互斥），M0-1~M0-5 复核仍开放；新增 M1-11（`MobEntity.x/y` 可为 `None` 的处置口径）、M3-10（指令合法性构造期护栏）、§8 两行异常场景；A/B 新增第 6 条筛选（剔除目标坐标不可信样本），`filter_version` 升 `m5-ab-v2`；字段快照升版判据改为引用 `ARCHITECTURE_V2 §4.1` | M0.1 复审（`6d270a6`、`4adaa20`） |
 | 2026-12-31 | v1.2 | M0-1 关闭（正式取消 `TaskItem` 契约，跨模块交互统一走 `EdgeBook` + `SkillRequest`/`SkillOutcome` + `StepOutput`，M2 多步队列用包内私有结构）；新增 §3.1 契约优先级规则（L2 `release_all` 最高、L3 guard 硬上限优先于 `charge` 豁免）并给出 M1 离线验收口径；同步 §5 M3-2/M3-3 阈值表述；`max_hold_guard_ms=0` 语义列为待 core 裁定 | 2026-12-31 拍板（取消 `TaskItem`）+ 审查员 L2/L3 裁定 |
+| 2026-12-31 | v1.3 | 基线改为 `7c66428` + **363 passed**（连跑 3 次一致）；新增 §1.5 M1 第二批覆盖矩阵（`tests/test_m1_perception.py` 37 用例：M1-3/6/7/9/10/11 + M0-2/M0-5 回归）；新增 §3.2 M1 验收状态与实机待补测清单（M1-1/2/4/5/8）；M0-2（`coerce_failcode`）、M0-5（`ReplayRecord` 脏标记双向校验）标为已关闭；`test_latest_applies_precise_action_age_gate` 改为注入可控时钟（消除全量偶发抖动）；上报门禁缺口：`testpaths=["tests"]` 导致 `ui/tests` 76 项不参与全量 | M1 第一批合入（`7c66428`）+ UI 侧抖动反馈 |
 
 维护规则：任何阈值调整必须写进本表并说明“为什么原阈值不成立 + 新阈值的实测依据”。

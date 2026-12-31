@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Any
 
 from core.contracts import MobEntity
+from core.failcodes import FailCode, coerce_failcode
 from world_model.inputs import FastView, SlowView
 
 
@@ -147,8 +148,48 @@ def views_from_perception(snapshot: Any) -> tuple[FastView | None, SlowView | No
     return fast_view_from_snapshot(snapshot), slow_view_from_snapshot(snapshot)
 
 
+def failcodes_from_snapshot(snapshot: Any) -> tuple[FailCode, ...]:
+    """把感知快照里的诊断名收敛成 `FailCode`（边界转换的唯一调用点）。
+
+    规则：
+    - 遍历 `degraded.reasons` / `anomalies.names()` / `reasons` 的值，逐个过 `coerce_failcode`；
+    - **无法归类的诊断名不冒充 `UNKNOWN` 报警**——`UNKNOWN` 只留给“确实出事但归不了类”的场景，
+      否则每条“遮挡/低对比度”都会变成一条 `UNKNOWN`，聚合器立刻被噪声淹掉；
+    - 去重并按首次出现顺序返回，保证回放可复现。
+    """
+    if snapshot is None:
+        return ()
+    names: list[str] = []
+    degraded = _attr(snapshot, "degraded")
+    for reason in _attr(degraded, "reasons", ()) or ():
+        names.append(str(reason))
+    anomalies = _attr(snapshot, "anomalies")
+    names_fn = _attr(anomalies, "names")
+    if callable(names_fn):
+        try:
+            names.extend(str(item) for item in names_fn())
+        except Exception:  # noqa: BLE001 - 对端实现变化不应打断主循环
+            pass
+    reasons = _attr(snapshot, "reasons", {}) or {}
+    values = _attr(reasons, "values")
+    if callable(values):
+        try:
+            for value in values():
+                names.append(str(getattr(value, "value", value)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    codes: list[FailCode] = []
+    for name in names:
+        code = coerce_failcode(name)
+        if code is not FailCode.UNKNOWN and code not in codes:
+            codes.append(code)
+    return tuple(codes)
+
+
 __all__ = [
     "fast_view_from_snapshot",
     "slow_view_from_snapshot",
     "views_from_perception",
+    "failcodes_from_snapshot",
 ]

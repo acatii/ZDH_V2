@@ -24,6 +24,27 @@ def _wait_until(predicate, timeout_s: float = 3.0, interval_s: float = 0.01) -> 
     return predicate()
 
 
+class _StepClock:
+    """可控单调时钟：默认冻结，只有显式 ``advance()`` 才前进。
+
+    测试侧消除时间敏感：帧年龄不再取决于"真实睡眠多久"与"采集线程是否恰好插进一帧"，
+    而是由本对象精确决定，全量并发运行时也不会抖。
+    """
+
+    __slots__ = ("_now",)
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self._now = float(start)
+
+    def __call__(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        if seconds < 0:
+            raise ValueError("时钟只能前进")
+        self._now += float(seconds)
+
+
 def _service(cfg: CaptureConfig | None = None, **fake_kwargs) -> tuple[CaptureService, FakeFrameSource]:
     cfg = cfg or CaptureConfig()
     source = FakeFrameSource(cfg, **fake_kwargs)
@@ -47,13 +68,36 @@ def test_service_publishes_frames_into_latest_slot() -> None:
 
 
 def test_latest_applies_precise_action_age_gate() -> None:
-    """``latest()`` 默认按精确动作门限校验：过期帧直接返回 None。"""
-    service, _ = _service()
+    """``latest()`` 默认按精确动作门限校验：过期帧直接返回 None。
+
+    确定性写法（原来用真实时钟 + ``sleep``，全量并行时偶发失败）：
+    1. 注入可控时钟，帧的 ``captured_at`` 由它决定；
+    2. **先停线程**再推进时钟——此时单槽不可能再被写入新帧，年龄完全可控；
+    3. 用"恰好等于门限不算过期、超过门限必过期"验证边界语义。
+    """
+    clock = _StepClock()
+    cfg = CaptureConfig()
+    source = FakeFrameSource(cfg, clock=clock)
+    service = CaptureService([("fake", source)], cfg, clock=clock)
     try:
         service.start()
         assert _wait_until(lambda: service.latest(max_age_ms=10_000) is not None)
-        time.sleep(0.05)
+        service.stop()  # 停线程后无新帧写入，年龄只由 clock 决定
+
+        published = service.slot.get()
+        assert published is not None
+        assert service.latest(max_age_ms=10_000) is published
+
+        # 前进 1.0ms：与门限相等不算过期（判据是 age > limit）
+        clock.advance(0.001)
+        assert service.latest(max_age_ms=1.0) is published
+
+        # 再前进 0.5ms：age=1.5ms > 1.0ms，必须判过期
+        clock.advance(0.0005)
         assert service.latest(max_age_ms=1.0) is None
+
+        # 缺省门限取 cfg.max_frame_age_ms（200ms），同一帧仍然可用
+        assert service.latest() is published
     finally:
         service.stop()
 

@@ -113,10 +113,21 @@ class WorldModelConfig:
     platform_y_tolerance_px: float = DEFAULT_PLATFORM_Y_TOLERANCE_PX
     rest_state: RestState | str = RestState.ACTIVE
     energy: float = 0.0
+    # 物理指纹由 runtime 用 config.physics_resolver.resolve_physics() 注入后透传；
+    # None = 尚未接线（明确“未知”），空串一律拒绝——那是“未知伪装成已确定”。
+    physics_signature: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "bounds", tuple(float(v) for v in self.bounds))
         object.__setattr__(self, "platforms", tuple(self.platforms))
+        if self.physics_signature is not None:
+            signature = str(self.physics_signature).strip()
+            if not signature:
+                raise ValueError(
+                    "physics_signature 不允许空串：未接线请传 None，"
+                    "空串会让回放/记忆误以为物理底座已确定"
+                )
+            object.__setattr__(self, "physics_signature", signature)
         x_min, x_max, y_min, y_max = self.bounds
         if x_min >= x_max or y_min >= y_max:
             raise ValueError(f"WorldModelConfig.bounds 必须递增: {self.bounds!r}")

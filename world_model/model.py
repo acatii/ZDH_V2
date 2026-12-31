@@ -27,7 +27,7 @@ from core.contracts import (
     WorldSnapshot,
     WorldState,
 )
-from core.failcodes import FailCode
+from core.failcodes import FailCode, coerce_failcode
 from world_model.inputs import FastView, LocalizationInputs, SlowView, WorldModelConfig
 
 # 位置夹边判定阈值（px）：小于这个量视为浮点噪声，不算“越界”。
@@ -99,6 +99,15 @@ class WorldModel:
         codes = tuple(self._pending)
         self._pending.clear()
         return codes
+
+    def report_failcodes(self, codes: "tuple[FailCode, ...] | list[FailCode]") -> None:
+        """并入外部（感知/采集/硬件边界）探测到的失效码，随下一次 `drain_failcodes()` 一并交出。
+
+        边界传进来的可能不是枚举（例如旧日志、外部脚本），统一经 `coerce_failcode` 收敛，
+        避免调用方各自写 try/except。
+        """
+        for code in codes:
+            self._pending.append(coerce_failcode(code))
 
     def reset(self, *, map_id: str | None = None) -> None:
         """完全复位（换会话/重新进图时用），不产生失效码。"""
@@ -451,7 +460,7 @@ class WorldModel:
             mp_ratio=(inputs.slow.mp_ratio if inputs.slow is not None else None),
             energy=config.energy if inputs.energy is None else inputs.energy,
             rest_state=config.rest_state if inputs.rest_state is None else inputs.rest_state,
-            physics_signature="",
+            physics_signature=config.physics_signature,
             platform_mob_density=_mob_density(mobs),
             prediction=prediction,
         )
